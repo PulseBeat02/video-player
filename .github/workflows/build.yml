@@ -10,6 +10,7 @@ on:
 
 env:
   VCPKG_BINARY_SOURCES: 'clear;files,${{ github.workspace }}/vcpkg-cache,readwrite'
+  VCPKG_OVERLAY_TRIPLETS: '${{ github.workspace }}/.github/triplets'
 
 jobs:
   build:
@@ -120,6 +121,14 @@ jobs:
             -DVCPKG_MANIFEST_MODE=ON \
             -DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded
 
+      - name: Upload vcpkg logs
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: vcpkg-logs-${{ matrix.name }}
+          path: ~/vcpkg/buildtrees/**/*.log
+          overwrite: true
+
       - name: Build
         shell: bash
         run: cmake --build build --parallel
@@ -160,6 +169,7 @@ jobs:
         uses: actions/download-artifact@v8
         with:
           path: artifacts
+          pattern: video-player-*
           merge-multiple: true
 
       - name: List artifacts
