@@ -17,18 +17,15 @@
  */
 
 #pragma once
-#pragma message("Header `foo.h` is deprecated!")
 
 #include <atomic>
 #include <chrono>
 #include <functional>
 #include <memory>
+#include <mutex>
 
+#include "media_utils.h"
 #include "utils.h"
-
-extern "C" {
-#include <libavutil/pixfmt.h>
-}
 
 constexpr long long NANOSECONDS_PER_SECOND = 1000000000LL;
 
@@ -36,11 +33,12 @@ struct AVFormatContext;
 struct AVCodecContext;
 struct AVCodec;
 struct AVStream;
-struct AVFrame;
 struct AVPacket;
-struct SwsContext;
-struct SwrContext;
 
+// play() blocks its thread until playback ends. pause(), resume(), stop(), seek() and getCurrentTime() may be called
+// from other threads. The control methods call the listener's callbacks while holding a lock that play() takes before
+// it returns, so a callback must not wait for play() to finish. The listener is borrowed: play() forgets it before it
+// returns, and the control methods do nothing but change the state while no play() is running.
 
 class Player {
 public:
@@ -56,6 +54,7 @@ public:
 
     Player &operator=(Player &&) = delete;
 
+    // Calls listener.onStop() exactly once, on the calling thread, when playback ends. Not called if play() throws.
     void play(PlayerEventAdapter &listener);
 
     void pause();
@@ -87,11 +86,7 @@ private:
 
     void allocateFrameResources();
 
-    void configureYUV420Frame() const;
-
-    void cleanupSwsContext();
-
-    void cleanupSwrContext();
+    void cleanupAll();
 
     void cleanupFrames();
 
@@ -104,14 +99,6 @@ private:
     void cleanupAudioDecoder();
 
     void cleanupFormatContext();
-
-    void recreateSwsContextIfNeeded(AVPixelFormat fmt);
-
-    static void makeFrameWritable(AVFrame *dst);
-
-    void scaleFrame(const AVFrame *src, const AVFrame *dst) const;
-
-    static void copyFrameTimestamps(const AVFrame *src, AVFrame *dst);
 
     void convertToYUV420(AVFrame *src, AVFrame *dst);
 
@@ -157,13 +144,11 @@ private:
 
     [[nodiscard]] bool isAudioPacket() const;
 
-    void recreateSwrContextIfNeeded();
-
     [[nodiscard]] AudioSampleBuffer constructAudioBuffer(const AVFrame *audio_frame_ptr) const;
 
     bool tryReceiveAudioFrame(AVFrame *audio_frame_ptr) const;
 
-    void resampleAudio(const AVFrame *src, AVFrame *dst);
+    bool resampleAudio(const AVFrame *src, AVFrame *dst);
 
     void processAudioPacket(const std::function<void(const AudioSampleBuffer &)> &callback);
 
@@ -196,7 +181,11 @@ private:
 
     [[nodiscard]] double getElapsedTime() const;
 
-    void resetTiming();
+    [[nodiscard]] double getElapsedTimeLocked() const;
+
+    void resetTiming(int64_t base = 0);
+
+    void setAdapter(PlayerEventAdapter *new_adapter);
 
     AVFormatContext *format_context = nullptr;
     AVCodecContext *decoder = nullptr;
@@ -204,23 +193,23 @@ private:
     AVPacket *packet = nullptr;
     AVFrame *frame = nullptr;
     AVFrame *yuv420 = nullptr;
-    SwsContext *sws = nullptr;
-    AVPixelFormat last_fmt;
+    Yuv420Converter converter;
 
     AVCodecContext *audio_decoder = nullptr;
     const AVCodec *audio_codec = nullptr;
     AVFrame *audio_frame = nullptr;
     AVFrame *audio_resampled = nullptr;
-    SwrContext *swr = nullptr;
-    int last_sample_rate = 0;
-    int last_channels = 0;
+    AudioResampler resampler;
 
     int video_stream_index = -1;
     int audio_stream_index = -1;
     double timebase = 0.0;
     double audio_timebase = 0.0;
 
-    std::chrono::steady_clock::time_point start_time;
+    // start_time, base_ts and pause_time are guarded by timing_mutex. It is never held while sleeping or while
+    // calling the listener.
+    mutable std::mutex timing_mutex;
+    std::chrono::steady_clock::time_point start_time{};
     std::atomic<bool> timing_started{false};
     int64_t base_ts = 0;
     double pause_time = 0.0;
@@ -229,5 +218,8 @@ private:
     std::atomic<bool> stopped{false};
     std::atomic<bool> seek_requested{false};
     std::atomic<double> seek_target{0.0};
-    PlayerEventAdapter *adapter = nullptr;
+
+    // Written by play() under adapter_mutex; the control methods hold adapter_mutex while they use it.
+    std::recursive_mutex adapter_mutex;
+    std::atomic<PlayerEventAdapter *> adapter{nullptr};
 };

@@ -21,6 +21,24 @@
 
 void init_openal_renderer();
 
+// Queues the samples. Only mono and stereo 16-bit buffers are supported; others are ignored without using a buffer.
+// The queue grows on demand up to a bound of a few seconds of audio; samples past that bound are dropped.
 void play_openal(const AudioSampleBuffer &audio_buffer);
+
+void pause_openal();
+
+void resume_openal();
+
+// Stops the source and returns every queued buffer, e.g. after a seek.
+void flush_openal();
+
+// Waits until the queued audio has been played, but at most max_seconds.
+void drain_openal(double max_seconds);
+
+int openal_queued_buffer_count();
+
+int openal_buffer_count();
+
+int openal_free_buffer_count();
 
 void destroy_openal_renderer();

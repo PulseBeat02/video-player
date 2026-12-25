@@ -24,24 +24,29 @@
 extern "C" {
 #include <libavformat/avformat.h>
 #include <libavcodec/avcodec.h>
-#include <libswscale/swscale.h>
-#include <libswresample/swresample.h>
-#include <libavutil/pixfmt.h>
-#include <libavutil/channel_layout.h>
 }
 
-Player::Player(const char *url) : last_fmt(AV_PIX_FMT_NONE) {
-    openInputFile(url);
-    findVideoStream();
-    findAudioStream();
-    initializeDecoder();
-    initializeAudioDecoder();
-    allocateFrameResources();
+Player::Player(const char *url) {
+    try {
+        openInputFile(url);
+        findVideoStream();
+        findAudioStream();
+        initializeDecoder();
+        initializeAudioDecoder();
+        allocateFrameResources();
+    } catch (...) {
+        cleanupAll();
+        throw;
+    }
 }
 
 Player::~Player() {
-    cleanupSwsContext();
-    cleanupSwrContext();
+    cleanupAll();
+}
+
+void Player::cleanupAll() {
+    converter.release();
+    resampler.release();
     cleanupFrames();
     cleanupAudioFrame();
     cleanupPacket();
@@ -135,7 +140,6 @@ void Player::allocateFrameResources() {
     if (!packet || !frame || !yuv420) {
         throw std::runtime_error("Could not allocate AVPacket/AVFrame");
     }
-    configureYUV420Frame();
     if (audio_decoder) {
         audio_frame = av_frame_alloc();
         audio_resampled = av_frame_alloc();
@@ -143,30 +147,6 @@ void Player::allocateFrameResources() {
             throw std::runtime_error("Could not allocate audio AVFrame");
         }
     }
-}
-
-void Player::configureYUV420Frame() const {
-    yuv420->format = AV_PIX_FMT_YUV420P;
-    yuv420->width = decoder->width;
-    yuv420->height = decoder->height;
-    if (const auto buffer_result = av_frame_get_buffer(yuv420, 32); buffer_result < 0) {
-        throw std::runtime_error("Could not allocate YUV420 buffer");
-    }
-}
-
-void Player::cleanupSwsContext() {
-    if (!sws) {
-        return;
-    }
-    sws_freeContext(sws);
-    sws = nullptr;
-}
-
-void Player::cleanupSwrContext() {
-    if (!swr) {
-        return;
-    }
-    swr_free(&swr);
 }
 
 void Player::cleanupFrames() {
@@ -195,43 +175,8 @@ void Player::cleanupFormatContext() {
     avformat_close_input(&format_context);
 }
 
-void Player::recreateSwsContextIfNeeded(const AVPixelFormat fmt) {
-    if (sws && fmt == last_fmt) {
-        return;
-    }
-    cleanupSwsContext();
-    sws = sws_getContext(
-        decoder->width, decoder->height, fmt,
-        decoder->width, decoder->height, AV_PIX_FMT_YUV420P,
-        SWS_BILINEAR, nullptr, nullptr, nullptr
-    );
-    if (!sws) {
-        throw std::runtime_error("Could not create sws context");
-    }
-    last_fmt = fmt;
-}
-
-void Player::makeFrameWritable(AVFrame *dst) {
-    if (const auto result = av_frame_make_writable(dst); result < 0) {
-        throw std::runtime_error("Could not make frame writable");
-    }
-}
-
-void Player::scaleFrame(const AVFrame *src, const AVFrame *dst) const {
-    sws_scale(sws, src->data, src->linesize, 0, src->height, dst->data, dst->linesize);
-}
-
-void Player::copyFrameTimestamps(const AVFrame *src, AVFrame *dst) {
-    dst->pts = src->pts;
-    dst->best_effort_timestamp = src->best_effort_timestamp;
-}
-
 void Player::convertToYUV420(AVFrame *src, AVFrame *dst) {
-    const auto fmt = static_cast<AVPixelFormat>(src->format);
-    recreateSwsContextIfNeeded(fmt);
-    makeFrameWritable(dst);
-    scaleFrame(src, dst);
-    copyFrameTimestamps(src, dst);
+    converter.convert(src, dst);
 }
 
 int Player::getYPlaneSize() const {
@@ -243,15 +188,16 @@ int Player::getYPlaneSize() const {
 int Player::getUVPlaneSize() const {
     const auto h = decoder->height;
     const auto linesize = frame->linesize[1];
-    return linesize * (h / 2);
+    return linesize * chroma_size(h);
 }
 
 VideoPixelBuffer Player::constructYUVFrameBuffer(const AVFrame *frame_ptr) const {
     const auto w = frame_ptr->width;
     const auto h = frame_ptr->height;
+    const auto h2 = chroma_size(h);
     const auto y_span = std::span<const uint8_t>(frame_ptr->data[0], frame_ptr->linesize[0] * h);
-    const auto u_span = std::span<const uint8_t>(frame_ptr->data[1], frame_ptr->linesize[1] * (h / 2));
-    const auto v_span = std::span<const uint8_t>(frame_ptr->data[2], frame_ptr->linesize[2] * (h / 2));
+    const auto u_span = std::span<const uint8_t>(frame_ptr->data[1], frame_ptr->linesize[1] * h2);
+    const auto v_span = std::span<const uint8_t>(frame_ptr->data[2], frame_ptr->linesize[2] * h2);
     const int64_t ts = frame_ptr->best_effort_timestamp;
     const double pts_sec =
             isValidTimestamp(ts) ? static_cast<double>(ts) * timebase : 0.0;
@@ -259,7 +205,8 @@ VideoPixelBuffer Player::constructYUVFrameBuffer(const AVFrame *frame_ptr) const
         pts_sec,
         y_span, u_span, v_span,
         frame_ptr->linesize[0], frame_ptr->linesize[1], frame_ptr->linesize[2],
-        w, h
+        w, h,
+        frame_ptr->colorspace, frame_ptr->color_range
     };
 }
 
@@ -275,21 +222,28 @@ bool Player::isValidTimestamp(const int64_t ts) {
 }
 
 void Player::initializeTimingIfNeeded(const int64_t ts) {
+    std::lock_guard lock(timing_mutex);
     if (timing_started.load()) {
         return;
     }
     start_time = std::chrono::steady_clock::now();
-    timing_started = true;
     base_ts = ts;
+    timing_started = true;
 }
 
 double Player::calculateTargetTime(const int64_t ts) const {
+    std::lock_guard lock(timing_mutex);
     return static_cast<double>(ts - base_ts) * timebase;
 }
 
 void Player::sleepUntilTargetTime(const double target_time) const {
+    std::chrono::steady_clock::time_point start;
+    {
+        std::lock_guard lock(timing_mutex);
+        start = start_time;
+    }
     const auto target_duration = std::chrono::duration<double>(target_time);
-    const auto wake_time = start_time + target_duration;
+    const auto wake_time = start + std::chrono::duration_cast<std::chrono::steady_clock::duration>(target_duration);
     std::this_thread::sleep_until(wake_time);
 }
 
@@ -328,13 +282,13 @@ AVFrame *Player::getOutputFrame(AVFrame *frame_ptr, AVFrame *yuv420_ptr) {
 }
 
 void Player::waitWhilePaused() const {
-    while (paused.load() && !stopped.load()) {
+    while (paused.load() && !shouldStopProcessing()) {
         std::this_thread::sleep_for(std::chrono::milliseconds(10));
     }
 }
 
 bool Player::shouldStopProcessing() const {
-    return stopped.load();
+    return stopped.load() || checkExternalStopRequest();
 }
 
 void Player::processAndDisplayFrame(AVFrame *frame_ptr, AVFrame *yuv420_ptr,
@@ -363,10 +317,8 @@ void Player::drainDecoder(AVFrame *frame_ptr, AVFrame *yuv420_ptr,
 }
 
 bool Player::checkExternalStopRequest() const {
-    if (!adapter->shouldStopPlayback()) {
-        return false;
-    }
-    return true;
+    const PlayerEventAdapter *listener = adapter.load();
+    return listener && listener->shouldStopPlayback();
 }
 
 void Player::unreferencePacket() const {
@@ -400,8 +352,7 @@ void Player::performSeek(const double time_seconds) {
     if (audio_decoder) {
         avcodec_flush_buffers(audio_decoder);
     }
-    resetTiming();
-    base_ts = timestamp;
+    resetTiming(timestamp);
 }
 
 bool Player::trySendPacket() const {
@@ -424,13 +375,7 @@ bool Player::readNextPacket() const {
 }
 
 bool Player::shouldContinuePlayback() const {
-    if (checkExternalStopRequest()) {
-        return false;
-    }
-    if (shouldStopProcessing()) {
-        return false;
-    }
-    return true;
+    return !shouldStopProcessing();
 }
 
 void Player::processVideoPacket(const std::function<void(const VideoPixelBuffer &)> &callback) {
@@ -441,11 +386,12 @@ void Player::processVideoPacket(const std::function<void(const VideoPixelBuffer 
 }
 
 void Player::handlePacket(const std::function<void(const VideoPixelBuffer &)> &callback) {
-    handleSeekRequest();
     processVideoPacket(callback);
     if (isAudioPacket()) {
         const std::function audio_callback = [&](const AudioSampleBuffer &a) {
-            adapter->onAudio(a);
+            if (const PlayerEventAdapter *listener = adapter.load()) {
+                listener->onAudio(a);
+            }
         };
         processAudioPacket(audio_callback);
     }
@@ -456,19 +402,30 @@ void Player::flushDecoder() const {
 }
 
 void Player::drainRemainingFrames(const std::function<void(const VideoPixelBuffer &)> &callback) {
+    if (shouldStopProcessing()) {
+        return;
+    }
     flushDecoder();
     drainDecoder(frame, yuv420, callback);
     if (audio_decoder) {
         avcodec_send_packet(audio_decoder, nullptr);
         const std::function audio_callback = [&](const AudioSampleBuffer &a) {
-            adapter->onAudio(a);
+            if (const PlayerEventAdapter *listener = adapter.load()) {
+                listener->onAudio(a);
+            }
         };
         drainAudioDecoder(audio_frame, audio_resampled, audio_callback);
     }
 }
 
+void Player::setAdapter(PlayerEventAdapter *new_adapter) {
+    std::lock_guard lock(adapter_mutex);
+    adapter = new_adapter;
+}
+
 void Player::play(PlayerEventAdapter &listener) {
-    this->adapter = &listener;
+    setAdapter(&listener);
+    const ScopeExit forgetListener([this] { setAdapter(nullptr); });
     listener.onStart();
     listener.onPlay();
     const std::function callback =
@@ -477,18 +434,18 @@ void Player::play(PlayerEventAdapter &listener) {
     };
     stopped = false;
     resetTiming();
-    while (readNextPacket()) {
-        if (!shouldContinuePlayback()) {
-            unreferencePacket();
+    while (shouldContinuePlayback()) {
+        handleSeekRequest();
+        if (!readNextPacket()) {
             break;
         }
         handlePacket(callback);
         unreferencePacket();
     }
     drainRemainingFrames(callback);
-    stop();
+    stopped = true;
+    setAdapter(nullptr);
     listener.onStop();
-    free(this->adapter);
 }
 
 void Player::savePauseTime() {
@@ -498,12 +455,22 @@ void Player::savePauseTime() {
 }
 
 void Player::pause() {
-    adapter->onPause();
+    {
+        std::lock_guard lock(adapter_mutex);
+        if (const PlayerEventAdapter *listener = adapter.load()) {
+            listener->onPause();
+        }
+    }
+    std::lock_guard lock(timing_mutex);
     if (paused.load()) {
         return;
     }
+    if (timing_started.load()) {
+        savePauseTime();
+    } else {
+        pause_time = 0.0;
+    }
     paused = true;
-    savePauseTime();
 }
 
 void Player::restoreTimeAfterPause() {
@@ -515,21 +482,31 @@ void Player::restoreTimeAfterPause() {
 }
 
 void Player::resume() {
-    adapter->onResume();
+    {
+        std::lock_guard lock(adapter_mutex);
+        if (const PlayerEventAdapter *listener = adapter.load()) {
+            listener->onResume();
+        }
+    }
+    std::lock_guard lock(timing_mutex);
     if (!paused.load()) {
         return;
     }
-    paused = false;
     restoreTimeAfterPause();
+    paused = false;
 }
 
 void Player::stop() {
-    adapter->onStop();
     stopped = true;
 }
 
 void Player::seek(const double time_seconds) {
-    adapter->onSeek(time_seconds);
+    {
+        std::lock_guard lock(adapter_mutex);
+        if (const PlayerEventAdapter *listener = adapter.load()) {
+            listener->onSeek(time_seconds);
+        }
+    }
     seek_target = time_seconds;
     seek_requested = true;
 }
@@ -541,64 +518,37 @@ double Player::getDuration() const {
     return static_cast<double>(format_context->duration) / AV_TIME_BASE;
 }
 
-double Player::getElapsedTime() const {
+double Player::getElapsedTimeLocked() const {
     const auto now = std::chrono::steady_clock::now();
     const auto elapsed = std::chrono::duration<double>(now - start_time);
     return elapsed.count();
 }
 
-double Player::getCurrentTime() const {
-    if (!timing_started.load()) {
-        return 0.0;
-    }
-    return getElapsedTime();
+double Player::getElapsedTime() const {
+    std::lock_guard lock(timing_mutex);
+    return getElapsedTimeLocked();
 }
 
-void Player::recreateSwrContextIfNeeded() {
-    if (!audio_decoder) {
-        return;
+double Player::getCurrentTime() const {
+    std::lock_guard lock(timing_mutex);
+    const double base = static_cast<double>(base_ts) * timebase;
+    if (!timing_started.load()) {
+        return base;
     }
-    const int sample_rate = audio_decoder->sample_rate;
-    const int channels = audio_decoder->ch_layout.nb_channels;
-    if (swr && sample_rate == last_sample_rate && channels == last_channels) {
-        return;
-    }
-    cleanupSwrContext();
-    int ret = swr_alloc_set_opts2(
-        &swr,
-        &audio_decoder->ch_layout,
-        AV_SAMPLE_FMT_S16,
-        sample_rate,
-        &audio_decoder->ch_layout,
-        audio_decoder->sample_fmt,
-        sample_rate,
-        0,
-        nullptr
-    );
-    if (ret < 0 || !swr) {
-        swr_free(&swr);
-        return;
-    }
-
-    ret = swr_init(swr);
-    if (ret < 0) {
-        swr_free(&swr);
-        return;
-    }
-    last_sample_rate = sample_rate;
-    last_channels = channels;
+    return base + (paused.load() ? pause_time : getElapsedTimeLocked());
 }
 
 AudioSampleBuffer Player::constructAudioBuffer(const AVFrame *audio_frame_ptr) const {
+    const int channels = resampler.getOutputChannels();
     const auto data_span = std::span<const uint8_t>(audio_frame_ptr->data[0],
-                                                     audio_frame_ptr->nb_samples * last_channels * 2);
+                                                     audio_frame_ptr->nb_samples * channels * 2);
     const int64_t ts = audio_frame_ptr->best_effort_timestamp;
     const double pts_sec = isValidTimestamp(ts) ? static_cast<double>(ts) * audio_timebase : 0.0;
     return {
         pts_sec,
         data_span,
-        last_sample_rate,
-        last_channels,
+        resampler.getOutputSampleRate(),
+        channels,
         audio_frame_ptr->nb_samples
     };
 }
@@ -614,24 +564,8 @@ bool Player::tryReceiveAudioFrame(AVFrame *audio_frame_ptr) const {
     return true;
 }
 
-void Player::resampleAudio(const AVFrame *src, AVFrame *dst) {
-    recreateSwrContextIfNeeded();
-    if (!swr) {
-        return;
-    }
-    av_frame_unref(dst);
-    dst->format = AV_SAMPLE_FMT_S16;
-    if (const auto layout_result = av_channel_layout_copy(&dst->ch_layout, &src->ch_layout); layout_result < 0) {
-        return;
-    }
-    dst->sample_rate = src->sample_rate;
-    dst->nb_samples = src->nb_samples;
-    if (const auto buffer_result = av_frame_get_buffer(dst, 0); buffer_result < 0) {
-        return;
-    }
-    swr_convert(swr, dst->data, dst->nb_samples, src->data, src->nb_samples);
-    dst->pts = src->pts;
-    dst->best_effort_timestamp = src->best_effort_timestamp;
+bool Player::resampleAudio(const AVFrame *src, AVFrame *dst) {
+    return resampler.resample(src, dst);
 }
 
 void Player::processAudioPacket(const std::function<void(const AudioSampleBuffer &)> &callback) {
@@ -650,16 +584,19 @@ void Player::drainAudioDecoder(AVFrame *audio_frame_ptr, AVFrame *audio_resample
         if (!tryReceiveAudioFrame(audio_frame_ptr)) {
             break;
         }
-        resampleAudio(audio_frame_ptr, audio_resampled_ptr);
-        const auto buffer = constructAudioBuffer(audio_resampled_ptr);
-        callback(buffer);
+        if (resampleAudio(audio_frame_ptr, audio_resampled_ptr)) {
+            const auto buffer = constructAudioBuffer(audio_resampled_ptr);
+            callback(buffer);
+        }
         if (shouldStopProcessing()) {
             break;
         }
     }
 }
 
-void Player::resetTiming() {
+void Player::resetTiming(const int64_t base) {
+    std::lock_guard lock(timing_mutex);
     timing_started = false;
     pause_time = 0.0;
+    base_ts = base;
 }

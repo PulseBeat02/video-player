@@ -15,7 +15,10 @@
 // along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 #include "gl_renderer.h"
+#include "media_utils.h"
 
+#include <stdexcept>
+#include <string>
 #include <vector>
 
 #include <glad/glad.h>
@@ -26,7 +29,10 @@ static GLuint prog;
 static GLuint quadVAO, quadVBO;
 static int gW, gH;
 static GLint locY, locUV;
+static GLint locMatrix, locLumaOffset, locLumaScale, locChromaScale;
 static std::vector<uint8_t> uvPacked;
+static bool frameUploaded = false;
+static int appliedColorspace = -1, appliedColorRange = -1, appliedHeight = -1;
 
 static auto YUV_FRAG = R"(#version 330 core
 in vec2 vUV;
@@ -34,19 +40,15 @@ out vec4 FragColor;
 
 uniform sampler2D Y;
 uniform sampler2D UV;
+uniform mat3 yuvMatrix;
+uniform float lumaOffset;
+uniform float lumaScale;
+uniform float chromaScale;
 
 void main() {
-    float y = texture(Y, vUV).r;
-    vec2 uv = texture(UV, vUV).rg;
-    float u = uv.r - 0.5;
-    float v = uv.g - 0.5;
-    y = (y - 0.0625) * 1.1643;
-    vec3 rgb = vec3(
-        y + 1.5958 * v,
-        y - 0.3917 * u - 0.8129 * v,
-        y + 2.0170 * u
-    );
-    FragColor = vec4(rgb, 1.0);
+    float y = (texture(Y, vUV).r - lumaOffset) * lumaScale;
+    vec2 uv = (texture(UV, vUV).rg - 0.5) * chromaScale;
+    FragColor = vec4(yuvMatrix * vec3(y, uv), 1.0);
 }
 )";
 
@@ -62,22 +64,46 @@ void main() {
 }
 )";
 
+constexpr GLsizei INFO_LOG_SIZE = 1024;
+
 static GLuint compile(const GLenum type, const char *src) {
     const GLuint shader = glCreateShader(type);
     glShaderSource(shader, 1, &src, nullptr);
     glCompileShader(shader);
+    GLint ok = GL_FALSE;
+    glGetShaderiv(shader, GL_COMPILE_STATUS, &ok);
+    if (ok != GL_TRUE) {
+        char log[INFO_LOG_SIZE] = {};
+        glGetShaderInfoLog(shader, INFO_LOG_SIZE - 1, nullptr, log);
+        glDeleteShader(shader);
+        throw std::runtime_error(std::string("Could not compile shader: ") + log);
+    }
     return shader;
 }
 
 static GLuint make_program() {
     const GLuint vShader = compile(GL_VERTEX_SHADER, YUV_VERT);
-    const GLuint fShader = compile(GL_FRAGMENT_SHADER, YUV_FRAG);
+    GLuint fShader = 0;
+    try {
+        fShader = compile(GL_FRAGMENT_SHADER, YUV_FRAG);
+    } catch (...) {
+        glDeleteShader(vShader);
+        throw;
+    }
     const GLuint program = glCreateProgram();
     glAttachShader(program, vShader);
     glAttachShader(program, fShader);
     glLinkProgram(program);
     glDeleteShader(vShader);
     glDeleteShader(fShader);
+    GLint ok = GL_FALSE;
+    glGetProgramiv(program, GL_LINK_STATUS, &ok);
+    if (ok != GL_TRUE) {
+        char log[INFO_LOG_SIZE] = {};
+        glGetProgramInfoLog(program, INFO_LOG_SIZE - 1, nullptr, log);
+        glDeleteProgram(program);
+        throw std::runtime_error(std::string("Could not link shader program: ") + log);
+    }
     return program;
 }
 
@@ -168,17 +194,39 @@ static void pack_uv420(const uint8_t *u, const int uPitchBytes, const uint8_t *v
 }
 
 
+static void apply_color(const int colorspace, const int colorRange, const int height) {
+    if (colorspace == appliedColorspace && colorRange == appliedColorRange && height == appliedHeight) {
+        return;
+    }
+    const YuvToRgbParameters parameters = select_yuv_to_rgb(colorspace, colorRange, height);
+    glUseProgram(prog);
+    glUniformMatrix3fv(locMatrix, 1, GL_FALSE, parameters.matrix);
+    glUniform1f(locLumaOffset, parameters.lumaOffset);
+    glUniform1f(locLumaScale, parameters.lumaScale);
+    glUniform1f(locChromaScale, parameters.chromaScale);
+    appliedColorspace = colorspace;
+    appliedColorRange = colorRange;
+    appliedHeight = height;
+}
+
 void init_opengl_renderer(const int width, const int height) {
     gW = width;
     gH = height;
+    frameUploaded = false;
+    appliedColorspace = appliedColorRange = appliedHeight = -1;
     make_tex_r8(texY, gW, gH);
-    make_tex_rg8(texUV, gW / 2, gH / 2);
+    make_tex_rg8(texUV, chroma_size(gW), chroma_size(gH));
     prog = make_program();
     locY = glGetUniformLocation(prog, "Y");
     locUV = glGetUniformLocation(prog, "UV");
+    locMatrix = glGetUniformLocation(prog, "yuvMatrix");
+    locLumaOffset = glGetUniformLocation(prog, "lumaOffset");
+    locLumaScale = glGetUniformLocation(prog, "lumaScale");
+    locChromaScale = glGetUniformLocation(prog, "chromaScale");
     glUseProgram(prog);
     glUniform1i(locY, 0);
     glUniform1i(locUV, 1);
+    apply_color(COLORSPACE_UNSPECIFIED, COLOR_RANGE_UNSPECIFIED, gH);
     glGenVertexArrays(1, &quadVAO);
     glGenBuffers(1, &quadVBO);
     glBindVertexArray(quadVAO);
@@ -194,40 +242,7 @@ void init_opengl_renderer(const int width, const int height) {
     }
 }
 
-void display_opengl(const VideoPixelBuffer &frame_buffer) {
-    auto *win = glfwGetCurrentContext();
-    if (!win || glfwWindowShouldClose(win)) {
-        return;
-    }
-    int fbW, fbH;
-
-    glfwGetFramebufferSize(win, &fbW, &fbH);
-    glfwSetWindowAspectRatio(win, gW, gH);
-
-    const int w = frame_buffer.getWidth();
-    const int h = frame_buffer.getHeight();
-    if (w != gW || h != gH) {
-        gW = w;
-        gH = h;
-        glfwSetWindowAspectRatio(win, gW, gH);
-        glDeleteTextures(1, &texY);
-        glDeleteTextures(1, &texUV);
-        make_tex_r8(texY, gW, gH);
-        make_tex_rg8(texUV, gW / 2, gH / 2);
-    }
-
-    const int w2 = w / 2;
-    const int h2 = h / 2;
-
-    upload_r8(texY, frame_buffer.getYPlaneBuffer().data(), frame_buffer.getYPitch(), w, h);
-
-    pack_uv420(
-        frame_buffer.getUPlaneBuffer().data(), frame_buffer.getUPitch(),
-        frame_buffer.getVPlaneBuffer().data(), frame_buffer.getVPitch(),
-        w2, h2
-    );
-    upload_rg8(texUV, uvPacked.data(), w2, w2, h2);
-
+static void draw_and_present() {
     glClear(GL_COLOR_BUFFER_BIT);
     glUseProgram(prog);
     glActiveTexture(GL_TEXTURE0);
@@ -241,6 +256,49 @@ void display_opengl(const VideoPixelBuffer &frame_buffer) {
     glfwPollEvents();
 }
 
+void display_opengl(const VideoPixelBuffer &frame_buffer) {
+    auto *win = glfwGetCurrentContext();
+    if (!win || glfwWindowShouldClose(win)) {
+        return;
+    }
+
+    const int w = frame_buffer.getWidth();
+    const int h = frame_buffer.getHeight();
+    if (w != gW || h != gH) {
+        gW = w;
+        gH = h;
+        glfwSetWindowAspectRatio(win, gW, gH);
+        glDeleteTextures(1, &texY);
+        glDeleteTextures(1, &texUV);
+        make_tex_r8(texY, gW, gH);
+        make_tex_rg8(texUV, chroma_size(gW), chroma_size(gH));
+    }
+
+    const int w2 = chroma_size(w);
+    const int h2 = chroma_size(h);
+
+    upload_r8(texY, frame_buffer.getYPlaneBuffer().data(), frame_buffer.getYPitch(), w, h);
+
+    pack_uv420(
+        frame_buffer.getUPlaneBuffer().data(), frame_buffer.getUPitch(),
+        frame_buffer.getVPlaneBuffer().data(), frame_buffer.getVPitch(),
+        w2, h2
+    );
+    upload_rg8(texUV, uvPacked.data(), w2, w2, h2);
+    apply_color(frame_buffer.getColorspace(), frame_buffer.getColorRange(), h);
+    frameUploaded = true;
+
+    draw_and_present();
+}
+
+void redraw_opengl() {
+    auto *win = glfwGetCurrentContext();
+    if (!win || glfwWindowShouldClose(win) || !frameUploaded) {
+        return;
+    }
+    draw_and_present();
+}
+
 void destroy_opengl_renderer() {
     glDeleteTextures(1, &texY);
     glDeleteTextures(1, &texUV);
@@ -249,4 +307,5 @@ void destroy_opengl_renderer() {
     glDeleteProgram(prog);
     uvPacked.clear();
     uvPacked.shrink_to_fit();
+    frameUploaded = false;
 }

@@ -14,10 +14,16 @@
 // You should have received a copy of the GNU General Public License
 // along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
+#include <cstdio>
+#include <exception>
+
 #include "al_renderer.h"
 #include "gl_renderer.h"
+#include "logging.h"
 #include "player_gpu.h"
 #include "window.h"
+
+constexpr double MAX_AUDIO_DRAIN_SECONDS = 5.0;
 
 void setup() {
     init_gl_window();
@@ -25,8 +31,15 @@ void setup() {
 }
 
 void teardown() {
+    if (!should_stop()) {
+        drain_openal(MAX_AUDIO_DRAIN_SECONDS);
+    }
     destroy_openal_renderer();
     destroy_gl_window();
+}
+
+void flush_audio_on_seek(double) {
+    flush_openal();
 }
 
 int main(const int argc, char *argv[]) {
@@ -34,13 +47,22 @@ int main(const int argc, char *argv[]) {
         fprintf(stderr, "Usage: %s <video_file>\n", argv[0]);
         return 1;
     }
-    PlayerGPU player(argv[1]);
-    PlayerEventAdapter adapter;
-    adapter.onStart = setup;
-    adapter.onStop = teardown;
-    adapter.onFrame = display_opengl;
-    adapter.onAudio = play_openal;
-    adapter.shouldStopPlayback = should_stop;
-    player.play(adapter);
+    try {
+        PlayerGPU player(argv[1]);
+        PlayerEventAdapter adapter;
+        adapter.onStart = setup;
+        adapter.onStop = teardown;
+        adapter.onFrame = display_opengl;
+        adapter.onRedraw = redraw_opengl;
+        adapter.onAudio = play_openal;
+        adapter.onPause = pause_openal;
+        adapter.onResume = resume_openal;
+        adapter.onSeek = flush_audio_on_seek;
+        adapter.shouldStopPlayback = should_stop;
+        player.play(adapter);
+    } catch (const std::exception &e) {
+        log_error("%s", e.what());
+        return 1;
+    }
     return 0;
 }

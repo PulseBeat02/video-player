@@ -23,4 +23,7 @@ void init_opengl_renderer(int width, int height);
 
 void display_opengl(const VideoPixelBuffer &frame_buffer);
 
+// Draws the frame uploaded by the last display_opengl call again, without uploading it.
+void redraw_opengl();
+
 void destroy_opengl_renderer();

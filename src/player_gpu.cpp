@@ -26,28 +26,33 @@
 extern "C" {
 #include <libavformat/avformat.h>
 #include <libavcodec/avcodec.h>
-#include <libswscale/swscale.h>
-#include <libswresample/swresample.h>
-#include <libavutil/pixfmt.h>
 }
 
 #include <GLFW/glfw3.h>
 
-constexpr double DROP_THRESHOLD_SEC = 0.050;
 constexpr double EARLY_EPSILON_SEC = 0.0015;
 
 PlayerGPU::PlayerGPU(const char *url) {
-    openInputFile(url);
-    findVideoStream();
-    findAudioStream();
-    initializeDecoder();
-    initializeAudioDecoder();
-    allocateFrameResources();
+    try {
+        openInputFile(url);
+        findVideoStream();
+        findAudioStream();
+        initializeDecoder();
+        initializeAudioDecoder();
+        allocateFrameResources();
+    } catch (...) {
+        cleanupAll();
+        throw;
+    }
 }
 
 PlayerGPU::~PlayerGPU() {
-    cleanupSwsContext();
-    cleanupSwrContext();
+    cleanupAll();
+}
+
+void PlayerGPU::cleanupAll() {
+    converter.release();
+    resampler.release();
     cleanupFrames();
     cleanupAudioFrame();
     cleanupPacket();
@@ -140,7 +145,6 @@ void PlayerGPU::allocateFrameResources() {
     if (!packet || !frame || !yuv420) {
         throw std::runtime_error("Could not allocate AVPacket/AVFrame");
     }
-    configureYUV420Frame();
     if (audio_decoder) {
         audio_frame = av_frame_alloc();
         audio_resampled = av_frame_alloc();
@@ -148,26 +152,6 @@ void PlayerGPU::allocateFrameResources() {
             throw std::runtime_error("Could not allocate audio AVFrame");
         }
     }
-}
-
-void PlayerGPU::configureYUV420Frame() const {
-    yuv420->format = AV_PIX_FMT_YUV420P;
-    yuv420->width = decoder->width;
-    yuv420->height = decoder->height;
-    if (const auto buffer_result = av_frame_get_buffer(yuv420, 32); buffer_result < 0) {
-        throw std::runtime_error("Could not allocate YUV420 buffer");
-    }
-}
-
-void PlayerGPU::cleanupSwsContext() {
-    if (!sws) return;
-    sws_freeContext(sws);
-    sws = nullptr;
-}
-
-void PlayerGPU::cleanupSwrContext() {
-    if (!swr) return;
-    swr_free(&swr);
 }
 
 void PlayerGPU::cleanupFrames() {
@@ -196,40 +180,8 @@ void PlayerGPU::cleanupFormatContext() {
     avformat_close_input(&format_context);
 }
 
-void PlayerGPU::recreateSwsContextIfNeeded(const AVPixelFormat fmt) {
-    if (sws && fmt == last_fmt) return;
-    cleanupSwsContext();
-    sws = sws_getContext(
-        decoder->width, decoder->height, fmt,
-        decoder->width, decoder->height, AV_PIX_FMT_YUV420P,
-        SWS_BILINEAR, nullptr, nullptr, nullptr);
-    if (!sws) {
-        throw std::runtime_error("Could not create sws context");
-    }
-    last_fmt = fmt;
-}
-
-void PlayerGPU::makeFrameWritable(AVFrame *dst) {
-    if (const auto result = av_frame_make_writable(dst); result < 0) {
-        throw std::runtime_error("Could not make frame writable");
-    }
-}
-
-void PlayerGPU::scaleFrame(const AVFrame *src, const AVFrame *dst) const {
-    sws_scale(sws, src->data, src->linesize, 0, src->height, dst->data, dst->linesize);
-}
-
-void PlayerGPU::copyFrameTimestamps(const AVFrame *src, AVFrame *dst) {
-    dst->pts = src->pts;
-    dst->best_effort_timestamp = src->best_effort_timestamp;
-}
-
 void PlayerGPU::convertToYUV420(AVFrame *src, AVFrame *dst) {
-    const auto fmt = static_cast<AVPixelFormat>(src->format);
-    recreateSwsContextIfNeeded(fmt);
-    makeFrameWritable(dst);
-    scaleFrame(src, dst);
-    copyFrameTimestamps(src, dst);
+    converter.convert(src, dst);
 }
 
 int64_t PlayerGPU::getFrameTimestamp(const AVFrame *frame_ptr) {
@@ -241,25 +193,45 @@ bool PlayerGPU::isValidTimestamp(const int64_t ts) {
     return ts != AV_NOPTS_VALUE;
 }
 
-void PlayerGPU::resetTiming() {
+void PlayerGPU::resetTiming(const int64_t base) {
+    std::lock_guard lock(timing_mutex);
     timing_started = false;
     pause_time = 0.0;
+    base_ts = base;
 }
 
 void PlayerGPU::initializeTimingIfNeeded(const int64_t ts) {
+    std::lock_guard lock(timing_mutex);
     if (timing_started.load()) return;
     start_time = std::chrono::steady_clock::now();
-    timing_started = true;
     base_ts = ts;
+    timing_started = true;
+}
+
+void PlayerGPU::rebaseClockTo(const double position_seconds) {
+    using Clock = std::chrono::steady_clock;
+    std::lock_guard lock(timing_mutex);
+    start_time = Clock::now() - std::chrono::duration_cast<Clock::duration>(std::chrono::duration<double>(position_seconds));
 }
 
 double PlayerGPU::ptsToSeconds(const int64_t ts) const {
+    std::lock_guard lock(timing_mutex);
     return static_cast<double>(ts - base_ts) * timebase;
 }
 
-double PlayerGPU::elapsedSeconds() const {
+double PlayerGPU::elapsedSecondsLocked() const {
     const auto now = std::chrono::steady_clock::now();
     return std::chrono::duration<double>(now - start_time).count();
+}
+
+double PlayerGPU::elapsedSeconds() const {
+    std::lock_guard lock(timing_mutex);
+    return elapsedSecondsLocked();
+}
+
+void PlayerGPU::setAdapter(PlayerEventAdapter *new_adapter) {
+    std::lock_guard lock(adapter_mutex);
+    adapter = new_adapter;
 }
 
 bool PlayerGPU::readNextPacket() const {
@@ -303,13 +275,14 @@ AVFrame *PlayerGPU::getOutputFrame(AVFrame *frame_ptr, AVFrame *yuv420_ptr) {
 }
 
 void PlayerGPU::waitWhilePaused() const {
-    while (paused.load() && !stopped.load()) {
+    while (paused.load() && !shouldStopPlayback()) {
         std::this_thread::yield();
     }
 }
 
 bool PlayerGPU::checkExternalStopRequest() const {
-    return adapter->shouldStopPlayback();
+    const PlayerEventAdapter *listener = adapter.load();
+    return listener && listener->shouldStopPlayback();
 }
 
 void PlayerGPU::handleSeekRequest() {
@@ -320,7 +293,6 @@ void PlayerGPU::handleSeekRequest() {
 }
 
 void PlayerGPU::performSeek(const double time_seconds) {
-    adapter->onSeek(time_seconds);
     const auto timestamp = static_cast<int64_t>(time_seconds / timebase);
     if (const auto seek_result = av_seek_frame(format_context, video_stream_index, timestamp, AVSEEK_FLAG_BACKWARD);
         seek_result < 0) {
@@ -330,8 +302,12 @@ void PlayerGPU::performSeek(const double time_seconds) {
     if (audio_decoder) {
         avcodec_flush_buffers(audio_decoder);
     }
-    resetTiming();
-    base_ts = timestamp;
+    resetTiming(timestamp);
+    consecutive_drops = 0;
+    last_present_time = std::chrono::steady_clock::now();
+    if (const PlayerEventAdapter *listener = adapter.load()) {
+        listener->onSeek(time_seconds);
+    }
 }
 
 void PlayerGPU::flushDecoder() const {
@@ -344,34 +320,45 @@ double PlayerGPU::getDuration() const {
 }
 
 double PlayerGPU::getCurrentTime() const {
-    if (!timing_started.load()) return 0.0;
-    return elapsedSeconds();
+    std::lock_guard lock(timing_mutex);
+    const double base = static_cast<double>(base_ts) * timebase;
+    if (!timing_started.load()) return base;
+    return base + (paused.load() ? pause_time : elapsedSecondsLocked());
 }
 
 void PlayerGPU::pause() {
-    adapter->onPause();
+    {
+        std::lock_guard lock(adapter_mutex);
+        if (const PlayerEventAdapter *listener = adapter.load()) {
+            listener->onPause();
+        }
+    }
+    std::lock_guard lock(timing_mutex);
     if (paused.load()) return;
+    pause_time = timing_started.load() ? elapsedSecondsLocked() : 0.0;
     paused = true;
-    const auto now = std::chrono::steady_clock::now();
-    pause_time = std::chrono::duration<double>(now - start_time).count();
 }
 
 void PlayerGPU::resume() {
-    adapter->onResume();
-    if (!paused.load()) return;
-    paused = false;
+    {
+        std::lock_guard lock(adapter_mutex);
+        if (const PlayerEventAdapter *listener = adapter.load()) {
+            listener->onResume();
+        }
+    }
     using Clock = std::chrono::steady_clock;
+    std::lock_guard lock(timing_mutex);
+    if (!paused.load()) return;
     const auto pause_dur = std::chrono::duration_cast<Clock::duration>(std::chrono::duration<double>(pause_time));
     start_time = Clock::now() - pause_dur;
+    paused = false;
 }
 
 void PlayerGPU::stop() {
-    adapter->onStop();
     stopped = true;
 }
 
 void PlayerGPU::seek(const double time_seconds) {
-    adapter->onSeek(time_seconds);
     seek_target = time_seconds;
     seek_requested = true;
 }
@@ -383,8 +370,10 @@ FrameCopy PlayerGPU::copyFrame(const AVFrame *yuv420_frame) const {
     buffer_frame.yPitch = yuv420_frame->linesize[0];
     buffer_frame.uPitch = yuv420_frame->linesize[1];
     buffer_frame.vPitch = yuv420_frame->linesize[2];
+    buffer_frame.colorspace = yuv420_frame->colorspace;
+    buffer_frame.colorRange = yuv420_frame->color_range;
     const int h = buffer_frame.height;
-    const int h2 = h / 2;
+    const int h2 = chroma_size(h);
     const size_t yBytes = static_cast<size_t>(buffer_frame.yPitch) * static_cast<size_t>(h);
     const size_t uBytes = static_cast<size_t>(buffer_frame.uPitch) * static_cast<size_t>(h2);
     const size_t vBytes = static_cast<size_t>(buffer_frame.vPitch) * static_cast<size_t>(h2);
@@ -401,25 +390,27 @@ FrameCopy PlayerGPU::copyFrame(const AVFrame *yuv420_frame) const {
 }
 
 void PlayerGPU::play(PlayerEventAdapter &listener) {
-    this->adapter = &listener;
+    setAdapter(&listener);
+    const ScopeExit forgetListener([this] { setAdapter(nullptr); });
     listener.onStart();
     listener.onPlay();
     glfwSwapInterval(1);
 
     stopped = false;
     resetTiming();
+    consecutive_drops = 0;
+    last_present_time = std::chrono::steady_clock::now();
 
     const std::function callback =
             [&](const VideoPixelBuffer &f) {
         listener.onFrame(f);
     };
     std::optional<FrameCopy> lastPresented;
-    while (readNextPacket()) {
-        if (shouldStopPlayback()) {
-            av_packet_unref(packet);
+    while (!shouldStopPlayback()) {
+        handleSeekRequest();
+        if (!readNextPacket()) {
             break;
         }
-        handleSeekRequest();
         if (isAudioPacket()) {
             processAudioPacket();
             av_packet_unref(packet);
@@ -445,13 +436,15 @@ void PlayerGPU::play(PlayerEventAdapter &listener) {
             if (!tryReceiveAudioFrame(audio_frame)) {
                 break;
             }
-            resampleAudio(audio_frame, audio_resampled);
-            const auto buffer = constructAudioBuffer(audio_resampled);
-            adapter->onAudio(buffer);
+            if (resampleAudio(audio_frame, audio_resampled)) {
+                const auto buffer = constructAudioBuffer(audio_resampled);
+                listener.onAudio(buffer);
+            }
         }
     }
 
-    stop();
+    stopped = true;
+    setAdapter(nullptr);
     listener.onStop();
 }
 
@@ -459,12 +452,22 @@ bool PlayerGPU::shouldStopPlayback() const {
     return stopped.load() || checkExternalStopRequest();
 }
 
+void PlayerGPU::redrawLastPresented(
+    const std::function<void(const VideoPixelBuffer &)> &onFrame,
+    const FrameCopy &lastPresented) const {
+    if (const PlayerEventAdapter *listener = adapter.load(); listener && listener->onRedraw) {
+        listener->onRedraw();
+        return;
+    }
+    onFrame(lastPresented.asBuffer());
+}
+
 void PlayerGPU::pumpPause(
     const std::function<void(const VideoPixelBuffer &)> &onFrame,
     const std::optional<FrameCopy> &lastPresented) const {
     while (paused.load() && !shouldStopPlayback()) {
         if (lastPresented) {
-            onFrame(lastPresented->asBuffer());
+            redrawLastPresented(onFrame, *lastPresented);
         } else {
             std::this_thread::yield();
         }
@@ -480,13 +483,20 @@ void PlayerGPU::presentWhileWaiting(
         pumpPause(onFrame, lastPresented);
         if (shouldStopPlayback()) return;
         if (const double nowSec = elapsedSeconds(); nowSec + EARLY_EPSILON_SEC >= targetPresentationSec) break;
-        onFrame(lastPresented->asBuffer());
+        redrawLastPresented(onFrame, *lastPresented);
     }
 }
 
 bool PlayerGPU::isLateEnoughToDrop(const double targetPresentationSec) const {
     const double nowSec = elapsedSeconds();
     return (nowSec - targetPresentationSec) > DROP_THRESHOLD_SEC;
+}
+
+LateFrameAction PlayerGPU::decideLateFrameAction(const double targetPresentationSec) const {
+    const double lagSec = elapsedSeconds() - targetPresentationSec;
+    const double sincePresentSec =
+            std::chrono::duration<double>(std::chrono::steady_clock::now() - last_present_time).count();
+    return decide_late_frame_action(lagSec, consecutive_drops, sincePresentSec);
 }
 
 void PlayerGPU::presentFrameCopy(
@@ -511,23 +521,32 @@ void PlayerGPU::decodeAndPresentAvailableFrames(
     std::optional<FrameCopy> &lastPresented) {
     while (true) {
         if (!tryReceiveFrame(frame)) break;
-        const AVFrame *outputFrame = getOutputFrame(frame, yuv420);
-        const auto timestamp = getFrameTimestamp(outputFrame);
+        const auto timestamp = getFrameTimestamp(frame);
         if (!isValidTimestamp(timestamp)) {
+            const AVFrame *outputFrame = getOutputFrame(frame, yuv420);
             pumpPause(onFrame, lastPresented);
             if (shouldStopPlayback()) break;
             presentFrameCopy(onFrame, lastPresented, copyFrame(outputFrame));
+            last_present_time = std::chrono::steady_clock::now();
             continue;
         }
         initializeTimingIfNeeded(timestamp);
         const double targetPresentationSec = ptsToSeconds(timestamp);
-        if (isLateEnoughToDrop(targetPresentationSec)) {
+        const LateFrameAction action = decideLateFrameAction(targetPresentationSec);
+        if (action == LateFrameAction::Drop) {
+            ++consecutive_drops;
             continue;
         }
+        if (action == LateFrameAction::PresentAndRebase) {
+            rebaseClockTo(targetPresentationSec);
+        }
+        consecutive_drops = 0;
+        const AVFrame *outputFrame = getOutputFrame(frame, yuv420);
         presentWhileWaiting(onFrame, lastPresented, targetPresentationSec);
         pumpPause(onFrame, lastPresented);
         if (shouldStopPlayback()) break;
         presentFrameCopyWithPts(onFrame, lastPresented, copyFrame(outputFrame), targetPresentationSec);
+        last_present_time = std::chrono::steady_clock::now();
     }
 }
 
@@ -555,51 +574,17 @@ void PlayerGPU::drainDecoderAndPresent(
     }
 }
 
-void PlayerGPU::recreateSwrContextIfNeeded() {
-    if (!audio_decoder) {
-        return;
-    }
-    const int sample_rate = audio_decoder->sample_rate;
-    const int channels = audio_decoder->ch_layout.nb_channels;
-    if (swr && sample_rate == last_sample_rate && channels == last_channels) {
-        return;
-    }
-    cleanupSwrContext();
-    int ret = swr_alloc_set_opts2(
-        &swr,
-        &audio_decoder->ch_layout,
-        AV_SAMPLE_FMT_S16,
-        sample_rate,
-        &audio_decoder->ch_layout,
-        audio_decoder->sample_fmt,
-        sample_rate,
-        0,
-        nullptr
-    );
-    if (ret < 0 || !swr) {
-        swr_free(&swr);
-        return;
-    }
-
-    ret = swr_init(swr);
-    if (ret < 0) {
-        swr_free(&swr);
-        return;
-    }
-    last_sample_rate = sample_rate;
-    last_channels = channels;
-}
-
 AudioSampleBuffer PlayerGPU::constructAudioBuffer(const AVFrame *audio_frame_ptr) const {
+    const int channels = resampler.getOutputChannels();
     const auto data_span = std::span<const uint8_t>(audio_frame_ptr->data[0],
-                                                     audio_frame_ptr->nb_samples * last_channels * 2);
+                                                     audio_frame_ptr->nb_samples * channels * 2);
     const int64_t ts = audio_frame_ptr->best_effort_timestamp;
     const double pts_sec = isValidTimestamp(ts) ? static_cast<double>(ts) * audio_timebase : 0.0;
     return {
         pts_sec,
         data_span,
-        last_sample_rate,
-        last_channels,
+        resampler.getOutputSampleRate(),
+        channels,
         audio_frame_ptr->nb_samples
     };
 }
@@ -615,24 +600,8 @@ bool PlayerGPU::tryReceiveAudioFrame(AVFrame *audio_frame_ptr) const {
     return true;
 }
 
-void PlayerGPU::resampleAudio(AVFrame *src, AVFrame *dst) {
-    recreateSwrContextIfNeeded();
-    if (!swr) {
-        return;
-    }
-    av_frame_unref(dst);
-    dst->format = AV_SAMPLE_FMT_S16;
-    if (const auto layout_result = av_channel_layout_copy(&dst->ch_layout, &src->ch_layout); layout_result < 0) {
-        return;
-    }
-    dst->sample_rate = src->sample_rate;
-    dst->nb_samples = src->nb_samples;
-    if (const auto buffer_result = av_frame_get_buffer(dst, 0); buffer_result < 0) {
-        return;
-    }
-    swr_convert(swr, dst->data, dst->nb_samples, const_cast<const uint8_t **>(src->data), src->nb_samples);
-    dst->pts = src->pts;
-    dst->best_effort_timestamp = src->best_effort_timestamp;
+bool PlayerGPU::resampleAudio(AVFrame *src, AVFrame *dst) {
+    return resampler.resample(src, dst);
 }
 
 void PlayerGPU::processAudioPacket() {
@@ -646,9 +615,12 @@ void PlayerGPU::processAudioPacket() {
         if (!tryReceiveAudioFrame(audio_frame)) {
             break;
         }
-        resampleAudio(audio_frame, audio_resampled);
-        const auto buffer = constructAudioBuffer(audio_resampled);
-        adapter->onAudio(buffer);
+        if (resampleAudio(audio_frame, audio_resampled)) {
+            const auto buffer = constructAudioBuffer(audio_resampled);
+            if (const PlayerEventAdapter *listener = adapter.load()) {
+                listener->onAudio(buffer);
+            }
+        }
         if (shouldStopPlayback()) {
             break;
         }

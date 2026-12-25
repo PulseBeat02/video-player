@@ -22,22 +22,21 @@
 #include <chrono>
 #include <cstdint>
 #include <functional>
+#include <mutex>
 #include <optional>
 #include <thread>
+#include "media_utils.h"
 #include "utils.h"
-
-extern "C" {
-#include <libavutil/pixfmt.h>
-}
 
 struct AVFormatContext;
 struct AVCodecContext;
 struct AVCodec;
-struct AVFrame;
 struct AVPacket;
-struct SwsContext;
-struct SwrContext;
 
+// play() blocks its thread until playback ends. pause(), resume(), stop(), seek() and getCurrentTime() may be called
+// from other threads. The control methods call the listener's callbacks while holding a lock that play() takes before
+// it returns, so a callback must not wait for play() to finish. The listener is borrowed: play() forgets it before it
+// returns, and the control methods do nothing but change the state while no play() is running.
 class PlayerGPU {
 public:
     explicit PlayerGPU(const char *url);
@@ -52,6 +51,7 @@ public:
 
     PlayerGPU &operator=(PlayerGPU &&) = delete;
 
+    // Calls listener.onStop() exactly once, on the calling thread, when playback ends. Not called if play() throws.
     void play(PlayerEventAdapter &listener);
 
     bool shouldStopPlayback() const;
@@ -106,11 +106,7 @@ private:
 
     void allocateFrameResources();
 
-    void configureYUV420Frame() const;
-
-    void cleanupSwsContext();
-
-    void cleanupSwrContext();
+    void cleanupAll();
 
     void cleanupFrames();
 
@@ -124,27 +120,30 @@ private:
 
     void cleanupFormatContext();
 
-    void recreateSwsContextIfNeeded(AVPixelFormat fmt);
-
-    static void makeFrameWritable(AVFrame *dst);
-
-    void scaleFrame(const AVFrame *src, const AVFrame *dst) const;
-
-    static void copyFrameTimestamps(const AVFrame *src, AVFrame *dst);
-
     void convertToYUV420(AVFrame *src, AVFrame *dst);
 
     static int64_t getFrameTimestamp(const AVFrame *frame_ptr);
 
     static bool isValidTimestamp(int64_t ts);
 
-    void resetTiming();
+    void resetTiming(int64_t base = 0);
 
     void initializeTimingIfNeeded(int64_t ts);
+
+    void rebaseClockTo(double position_seconds);
 
     [[nodiscard]] double ptsToSeconds(int64_t ts) const;
 
     [[nodiscard]] double elapsedSeconds() const;
+
+    [[nodiscard]] double elapsedSecondsLocked() const;
+
+    void setAdapter(PlayerEventAdapter *new_adapter);
+
+    void redrawLastPresented(const std::function<void(const VideoPixelBuffer &)> &onFrame,
+                             const FrameCopy &lastPresented) const;
+
+    [[nodiscard]] LateFrameAction decideLateFrameAction(double targetPresentationSec) const;
 
     bool readNextPacket() const;
 
@@ -152,13 +151,11 @@ private:
 
     [[nodiscard]] bool isAudioPacket() const;
 
-    void recreateSwrContextIfNeeded();
-
     [[nodiscard]] AudioSampleBuffer constructAudioBuffer(const AVFrame *audio_frame) const;
 
     bool tryReceiveAudioFrame(AVFrame *audio_frame_ptr) const;
 
-    void resampleAudio(AVFrame *src, AVFrame *dst);
+    bool resampleAudio(AVFrame *src, AVFrame *dst);
 
     void processAudioPacket();
 
@@ -188,26 +185,30 @@ private:
     AVPacket *packet = nullptr;
     AVFrame *frame = nullptr;
     AVFrame *yuv420 = nullptr;
-    SwsContext *sws = nullptr;
-    AVPixelFormat last_fmt = AV_PIX_FMT_NONE;
+    Yuv420Converter converter;
 
     AVCodecContext *audio_decoder = nullptr;
     const AVCodec *audio_codec = nullptr;
     AVFrame *audio_frame = nullptr;
     AVFrame *audio_resampled = nullptr;
-    SwrContext *swr = nullptr;
-    int last_sample_rate = 0;
-    int last_channels = 0;
+    AudioResampler resampler;
 
     int video_stream_index = -1;
     int audio_stream_index = -1;
     double timebase = 0.0;
     double audio_timebase = 0.0;
 
+    // start_time, base_ts and pause_time are guarded by timing_mutex. It is never held while sleeping or while
+    // calling the listener.
+    mutable std::mutex timing_mutex;
     std::chrono::steady_clock::time_point start_time{};
     std::atomic<bool> timing_started{false};
     int64_t base_ts = 0;
     double pause_time = 0.0;
+
+    // Only touched by the playback thread.
+    int consecutive_drops = 0;
+    std::chrono::steady_clock::time_point last_present_time{};
 
     std::atomic<bool> paused{false};
     std::atomic<bool> stopped{false};
@@ -218,5 +219,7 @@ private:
     std::thread render_thread;
 
     FrameQueue queue{10};
-    PlayerEventAdapter *adapter = nullptr;
+    // Written by play() under adapter_mutex; the control methods hold adapter_mutex while they use it.
+    std::recursive_mutex adapter_mutex;
+    std::atomic<PlayerEventAdapter *> adapter{nullptr};
 };

@@ -53,10 +53,26 @@ void init_gl_window() {
         return;
     }
 
-    glfwInit();
+    if (!glfwInit()) {
+        throw std::runtime_error("Could not initialize GLFW");
+    }
+
+    glfwWindowHint(GLFW_CONTEXT_VERSION_MAJOR, 3);
+    glfwWindowHint(GLFW_CONTEXT_VERSION_MINOR, 3);
+    glfwWindowHint(GLFW_OPENGL_PROFILE, GLFW_OPENGL_CORE_PROFILE);
+    glfwWindowHint(GLFW_OPENGL_FORWARD_COMPAT, GLFW_TRUE);
+
     display_window = glfwCreateWindow(DEFAULT_WIDTH, DEFAULT_HEIGHT, DEFAULT_WINDOW_TITLE, nullptr, nullptr);
+    if (!display_window) {
+        glfwTerminate();
+        throw std::runtime_error("Could not create an OpenGL 3.3 core profile window");
+    }
+
     glfwMakeContextCurrent(display_window);
     if (!gladLoadGLLoader(reinterpret_cast<GLADloadproc>(glfwGetProcAddress))) {
+        glfwDestroyWindow(display_window);
+        display_window = nullptr;
+        glfwTerminate();
         throw std::runtime_error("GL init failed");
     }
 
@@ -65,7 +81,12 @@ void init_gl_window() {
     glViewport(0, 0, fbW, fbH);
     glfwSetFramebufferSizeCallback(display_window, framebuffer_size_callback);
     glDisable(GL_SCISSOR_TEST);
-    init_opengl_renderer(960, 540);
+    try {
+        init_opengl_renderer(960, 540);
+    } catch (...) {
+        destroy_gl_window();
+        throw;
+    }
     center_gl_window();
 }
 

@@ -26,6 +26,10 @@
 #include <vector>
 #include <functional>
 
+// Same values as AVCOL_SPC_UNSPECIFIED and AVCOL_RANGE_UNSPECIFIED (checked in media_utils.cpp).
+constexpr int COLORSPACE_UNSPECIFIED = 2;
+constexpr int COLOR_RANGE_UNSPECIFIED = 0;
+
 class VideoPixelBuffer {
     double pts = 0.0;
     std::span<const uint8_t> y;
@@ -36,6 +40,8 @@ class VideoPixelBuffer {
     int vPitch = 0;
     int width = 0;
     int height = 0;
+    int colorspace = COLORSPACE_UNSPECIFIED;
+    int colorRange = COLOR_RANGE_UNSPECIFIED;
 
 public:
     VideoPixelBuffer() = default;
@@ -45,11 +51,18 @@ public:
                      const std::span<const uint8_t> u,
                      const std::span<const uint8_t> v,
                      const int yPitch, const int uPitch, const int vPitch,
-                     const int width, const int height)
+                     const int width, const int height,
+                     const int colorspace = COLORSPACE_UNSPECIFIED,
+                     const int colorRange = COLOR_RANGE_UNSPECIFIED)
         : pts(pts), y(y), u(u), v(v),
           yPitch(yPitch), uPitch(uPitch), vPitch(vPitch),
-          width(width), height(height) {
+          width(width), height(height),
+          colorspace(colorspace), colorRange(colorRange) {
     }
+
+    // AVFrame::colorspace and AVFrame::color_range of the source frame.
+    [[nodiscard]] int getColorspace() const { return colorspace; }
+    [[nodiscard]] int getColorRange() const { return colorRange; }
 
     [[nodiscard]] double getPts() const { return pts; }
     [[nodiscard]] std::span<const uint8_t> getYPlaneBuffer() const { return y; }
@@ -103,6 +116,8 @@ struct FrameCopy {
     std::vector<uint8_t> y;
     std::vector<uint8_t> u;
     std::vector<uint8_t> v;
+    int colorspace = COLORSPACE_UNSPECIFIED;
+    int colorRange = COLOR_RANGE_UNSPECIFIED;
 
     [[nodiscard]] VideoPixelBuffer asBuffer() const {
         return {
@@ -111,7 +126,8 @@ struct FrameCopy {
             std::span(u.data(), u.size()),
             std::span(v.data(), v.size()),
             yPitch, uPitch, vPitch,
-            width, height
+            width, height,
+            colorspace, colorRange
         };
     }
 };
@@ -212,4 +228,6 @@ struct PlayerEventAdapter {
     };
     std::function<void(const AudioSampleBuffer &)> onAudio = [](const AudioSampleBuffer &) {
     };
+    // Optional: draws the last presented frame again without uploading it. When empty, onFrame is used instead.
+    std::function<void()> onRedraw;
 };

@@ -31,10 +31,13 @@ pkg_check_modules(AVUTIL REQUIRED IMPORTED_TARGET libavutil)
 pkg_check_modules(SWSCALE REQUIRED IMPORTED_TARGET libswscale)
 pkg_check_modules(SWRESAMPLE REQUIRED IMPORTED_TARGET libswresample)
 
-add_executable(graphics)
-add_subdirectory(src)
+set(PULSE_SANITIZERS "" CACHE STRING "Value of -fsanitize= for GCC and Clang, e.g. address,undefined or thread")
+if(PULSE_SANITIZERS AND NOT MSVC)
+    add_compile_options(-fsanitize=${PULSE_SANITIZERS} -fno-omit-frame-pointer)
+    add_link_options(-fsanitize=${PULSE_SANITIZERS})
+endif()
 
-target_link_libraries(graphics PRIVATE
+set(PULSE_LIBRARIES
         OpenAL::OpenAL
         glfw
         glad::glad
@@ -44,3 +47,13 @@ target_link_libraries(graphics PRIVATE
         PkgConfig::SWSCALE
         PkgConfig::SWRESAMPLE
 )
+
+add_executable(graphics)
+add_subdirectory(src)
+
+target_link_libraries(graphics PRIVATE ${PULSE_LIBRARIES})
+
+include(CTest)
+if(BUILD_TESTING)
+    add_subdirectory(tests)
+endif()
