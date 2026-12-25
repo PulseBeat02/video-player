@@ -75,6 +75,8 @@ void Player::findVideoStream() {
 
     const auto *video_stream = format_context->streams[video_stream_index];
     timebase = av_q2d(video_stream->time_base);
+    stream_start = video_stream->start_time != AV_NOPTS_VALUE ? video_stream->start_time : 0;
+    base_ts = stream_start;
     codec = codec_ptr;
 }
 
@@ -237,14 +239,27 @@ double Player::calculateTargetTime(const int64_t ts) const {
 }
 
 void Player::sleepUntilTargetTime(const double target_time) const {
-    std::chrono::steady_clock::time_point start;
-    {
-        std::lock_guard lock(timing_mutex);
-        start = start_time;
+    constexpr auto slice = std::chrono::milliseconds(10);
+    while (!shouldStopProcessing() && !seek_requested.load()) {
+        if (paused.load()) {
+            waitWhilePaused();
+            continue;
+        }
+        std::chrono::steady_clock::time_point start;
+        {
+            std::lock_guard lock(timing_mutex);
+            start = start_time;
+        }
+        const auto target_duration = std::chrono::duration<double>(target_time);
+        const auto wake_time =
+                start + std::chrono::duration_cast<std::chrono::steady_clock::duration>(target_duration);
+        const auto now = std::chrono::steady_clock::now();
+        if (now >= wake_time) {
+            break;
+        }
+        const auto remaining = wake_time - now;
+        std::this_thread::sleep_for(remaining < slice ? remaining : slice);
     }
-    const auto target_duration = std::chrono::duration<double>(target_time);
-    const auto wake_time = start + std::chrono::duration_cast<std::chrono::steady_clock::duration>(target_duration);
-    std::this_thread::sleep_until(wake_time);
 }
 
 void Player::sleepForFrame(const AVFrame *frame_ptr) {
@@ -282,7 +297,7 @@ AVFrame *Player::getOutputFrame(AVFrame *frame_ptr, AVFrame *yuv420_ptr) {
 }
 
 void Player::waitWhilePaused() const {
-    while (paused.load() && !shouldStopProcessing()) {
+    while (paused.load() && !shouldStopProcessing() && !seek_requested.load()) {
         std::this_thread::sleep_for(std::chrono::milliseconds(10));
     }
 }
@@ -295,10 +310,13 @@ void Player::processAndDisplayFrame(AVFrame *frame_ptr, AVFrame *yuv420_ptr,
                                     const std::function<void(const VideoPixelBuffer &)> &callback) {
     const auto *output = getOutputFrame(frame_ptr, yuv420_ptr);
     waitWhilePaused();
-    if (shouldStopProcessing()) {
+    if (shouldStopProcessing() || seek_requested.load()) {
         return;
     }
     sleepForFrame(output);
+    if (shouldStopProcessing() || seek_requested.load()) {
+        return;
+    }
     const auto buffer = constructYUVFrameBuffer(output);
     callback(buffer);
 }
@@ -310,7 +328,7 @@ void Player::drainDecoder(AVFrame *frame_ptr, AVFrame *yuv420_ptr,
             break;
         }
         processAndDisplayFrame(frame_ptr, yuv420_ptr, callback);
-        if (shouldStopProcessing()) {
+        if (shouldStopProcessing() || seek_requested.load()) {
             break;
         }
     }
@@ -334,16 +352,14 @@ bool Player::isAudioPacket() const {
 }
 
 void Player::handleSeekRequest() {
-    if (!seek_requested.load()) {
+    if (!seek_requested.exchange(false)) {
         return;
     }
-    const auto target = seek_target.load();
-    seek_requested = false;
-    performSeek(target);
+    performSeek(seek_target.load());
 }
 
 void Player::performSeek(const double time_seconds) {
-    const auto timestamp = static_cast<int64_t>(time_seconds / timebase);
+    const auto timestamp = stream_start + static_cast<int64_t>(time_seconds / timebase);
     if (const auto seek_result = av_seek_frame(format_context, video_stream_index, timestamp, AVSEEK_FLAG_BACKWARD);
         seek_result < 0) {
         return;
@@ -353,6 +369,9 @@ void Player::performSeek(const double time_seconds) {
         avcodec_flush_buffers(audio_decoder);
     }
     resetTiming(timestamp);
+    if (const PlayerEventAdapter *listener = adapter.load()) {
+        listener->onSeek(time_seconds);
+    }
 }
 
 bool Player::trySendPacket() const {
@@ -388,6 +407,10 @@ void Player::processVideoPacket(const std::function<void(const VideoPixelBuffer 
 void Player::handlePacket(const std::function<void(const VideoPixelBuffer &)> &callback) {
     processVideoPacket(callback);
     if (isAudioPacket()) {
+        waitWhilePaused();
+        if (shouldStopProcessing() || seek_requested.load()) {
+            return;
+        }
         const std::function audio_callback = [&](const AudioSampleBuffer &a) {
             if (const PlayerEventAdapter *listener = adapter.load()) {
                 listener->onAudio(a);
@@ -402,12 +425,12 @@ void Player::flushDecoder() const {
 }
 
 void Player::drainRemainingFrames(const std::function<void(const VideoPixelBuffer &)> &callback) {
-    if (shouldStopProcessing()) {
+    if (shouldStopProcessing() || seek_requested.load()) {
         return;
     }
     flushDecoder();
     drainDecoder(frame, yuv420, callback);
-    if (audio_decoder) {
+    if (audio_decoder && !shouldStopProcessing() && !seek_requested.load()) {
         avcodec_send_packet(audio_decoder, nullptr);
         const std::function audio_callback = [&](const AudioSampleBuffer &a) {
             if (const PlayerEventAdapter *listener = adapter.load()) {
@@ -424,6 +447,7 @@ void Player::setAdapter(PlayerEventAdapter *new_adapter) {
 }
 
 void Player::play(PlayerEventAdapter &listener) {
+    stopped = false;
     setAdapter(&listener);
     const ScopeExit forgetListener([this] { setAdapter(nullptr); });
     listener.onStart();
@@ -432,17 +456,21 @@ void Player::play(PlayerEventAdapter &listener) {
             [&](const VideoPixelBuffer &f) {
         listener.onFrame(f);
     };
-    stopped = false;
-    resetTiming();
+    resetTiming(stream_start);
     while (shouldContinuePlayback()) {
-        handleSeekRequest();
-        if (!readNextPacket()) {
+        while (shouldContinuePlayback()) {
+            handleSeekRequest();
+            if (!readNextPacket()) {
+                break;
+            }
+            handlePacket(callback);
+            unreferencePacket();
+        }
+        drainRemainingFrames(callback);
+        if (!seek_requested.load() || shouldStopProcessing()) {
             break;
         }
-        handlePacket(callback);
-        unreferencePacket();
     }
-    drainRemainingFrames(callback);
     stopped = true;
     setAdapter(nullptr);
     listener.onStop();
@@ -501,12 +529,6 @@ void Player::stop() {
 }
 
 void Player::seek(const double time_seconds) {
-    {
-        std::lock_guard lock(adapter_mutex);
-        if (const PlayerEventAdapter *listener = adapter.load()) {
-            listener->onSeek(time_seconds);
-        }
-    }
     seek_target = time_seconds;
     seek_requested = true;
 }
@@ -531,7 +553,7 @@ double Player::getElapsedTime() const {
 
 double Player::getCurrentTime() const {
     std::lock_guard lock(timing_mutex);
-    const double base = static_cast<double>(base_ts) * timebase;
+    const double base = static_cast<double>(base_ts - stream_start) * timebase;
     if (!timing_started.load()) {
         return base;
     }
@@ -588,7 +610,7 @@ void Player::drainAudioDecoder(AVFrame *audio_frame_ptr, AVFrame *audio_resample
             const auto buffer = constructAudioBuffer(audio_resampled_ptr);
             callback(buffer);
         }
-        if (shouldStopProcessing()) {
+        if (shouldStopProcessing() || seek_requested.load()) {
             break;
         }
     }

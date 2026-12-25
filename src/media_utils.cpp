@@ -19,6 +19,7 @@
 #include <stdexcept>
 
 extern "C" {
+#include <libavutil/opt.h>
 #include <libavutil/pixdesc.h>
 #include <libavutil/pixfmt.h>
 #include <libavutil/samplefmt.h>
@@ -41,6 +42,8 @@ namespace {
     constexpr double KB_601 = 0.114;
     constexpr double KR_709 = 0.2126;
     constexpr double KB_709 = 0.0722;
+    constexpr double KR_2020 = 0.2627;
+    constexpr double KB_2020 = 0.0593;
 
     constexpr int HD_MINIMUM_HEIGHT = 720;
 
@@ -58,7 +61,7 @@ namespace {
 
     bool isRgbFormat(const int format) {
         const AVPixFmtDescriptor *descriptor = av_pix_fmt_desc_get(static_cast<AVPixelFormat>(format));
-        return descriptor && (descriptor->flags & AV_PIX_FMT_FLAG_RGB);
+        return descriptor && (descriptor->flags & (AV_PIX_FMT_FLAG_RGB | AV_PIX_FMT_FLAG_PAL));
     }
 }
 
@@ -80,19 +83,36 @@ void Yuv420Converter::release() {
 
 void Yuv420Converter::rebuild(const AVFrame *src, const Key &wanted) {
     release();
-    SwsContext *context = sws_getContext(
-        src->width, src->height, static_cast<AVPixelFormat>(src->format),
-        src->width, src->height, AV_PIX_FMT_YUV420P,
-        SWS_BILINEAR, nullptr, nullptr, nullptr);
+    SwsContext *context = sws_alloc_context();
     if (!context) {
-        throw std::runtime_error("Could not create sws context");
+        throw std::runtime_error("Could not allocate sws context");
     }
 
     const bool rgbSource = isRgbFormat(src->format);
     const int colorspace = rgbSource ? AVCOL_SPC_SMPTE170M : resolve_colorspace(src->colorspace, src->height);
-    const int sourceRange = (src->color_range == AVCOL_RANGE_JPEG || isFullRangeFormat(src->format)) ? 1 : 0;
+    const int sourceRange =
+            (!rgbSource && (src->color_range == AVCOL_RANGE_JPEG || isFullRangeFormat(src->format))) ? 1 : 0;
+
+    if (av_opt_set_int(context, "srcw", src->width, 0) < 0 ||
+        av_opt_set_int(context, "srch", src->height, 0) < 0 ||
+        av_opt_set_int(context, "src_format", src->format, 0) < 0 ||
+        av_opt_set_int(context, "dstw", src->width, 0) < 0 ||
+        av_opt_set_int(context, "dsth", src->height, 0) < 0 ||
+        av_opt_set_int(context, "dst_format", AV_PIX_FMT_YUV420P, 0) < 0 ||
+        av_opt_set_int(context, "sws_flags", SWS_BILINEAR, 0) < 0 ||
+        av_opt_set_int(context, "src_range", sourceRange, 0) < 0 ||
+        av_opt_set_int(context, "dst_range", 0, 0) < 0 ||
+        sws_init_context(context, nullptr, nullptr) < 0) {
+        sws_freeContext(context);
+        throw std::runtime_error("Could not initialize sws context");
+    }
+
     const int *table = sws_getCoefficients(colorspace);
-    sws_setColorspaceDetails(context, table, sourceRange, table, 0, 0, SWS_FIXED_POINT_ONE, SWS_FIXED_POINT_ONE);
+    if (sws_setColorspaceDetails(context, table, sourceRange, table, 0, 0, SWS_FIXED_POINT_ONE, SWS_FIXED_POINT_ONE) <
+        0) {
+        sws_freeContext(context);
+        throw std::runtime_error("Could not configure sws colorspace details");
+    }
 
     sws = context;
     key = wanted;
@@ -219,6 +239,9 @@ bool AudioResampler::resample(const AVFrame *src, AVFrame *dst) {
 }
 
 int resolve_colorspace(const int colorspace, const int height) {
+    if (colorspace == AVCOL_SPC_BT2020_NCL || colorspace == AVCOL_SPC_BT2020_CL) {
+        return AVCOL_SPC_BT2020_NCL;
+    }
     if (colorspace == AVCOL_SPC_BT709 || colorspace == AVCOL_SPC_BT470BG || colorspace == AVCOL_SPC_SMPTE170M) {
         return colorspace;
     }
@@ -226,9 +249,16 @@ int resolve_colorspace(const int colorspace, const int height) {
 }
 
 YuvToRgbParameters select_yuv_to_rgb(const int colorspace, const int color_range, const int height) {
-    const bool bt709 = resolve_colorspace(colorspace, height) == AVCOL_SPC_BT709;
-    const double kr = bt709 ? KR_709 : KR_601;
-    const double kb = bt709 ? KB_709 : KB_601;
+    const int resolved = resolve_colorspace(colorspace, height);
+    double kr = KR_601;
+    double kb = KB_601;
+    if (resolved == AVCOL_SPC_BT709) {
+        kr = KR_709;
+        kb = KB_709;
+    } else if (resolved == AVCOL_SPC_BT2020_NCL) {
+        kr = KR_2020;
+        kb = KB_2020;
+    }
     const double kg = 1.0 - kr - kb;
     const double redFromV = 2.0 * (1.0 - kr);
     const double blueFromU = 2.0 * (1.0 - kb);

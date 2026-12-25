@@ -416,3 +416,100 @@ TEST(normal_playback_never_drops) {
         CHECK(decide_late_frame_action(0.004 * (frame % 5), 0, 0.04) == LateFrameAction::Present);
     }
 }
+
+namespace {
+    FramePointer makeYuv10Frame(const AVPixelFormat format, const int width, const int height, const uint16_t luma,
+                                const uint16_t chroma) {
+        FramePointer frame(av_frame_alloc());
+        frame->format = format;
+        frame->width = width;
+        frame->height = height;
+        frame->color_range = AVCOL_RANGE_JPEG;
+        frame->colorspace = AVCOL_SPC_BT709;
+        CHECK(av_frame_get_buffer(frame.get(), 32) >= 0);
+        const AVPixFmtDescriptor *descriptor = av_pix_fmt_desc_get(format);
+        for (int plane = 0; plane < 3; ++plane) {
+            const int rows = plane == 0 ? height : AV_CEIL_RSHIFT(height, descriptor->log2_chroma_h);
+            const int cols = plane == 0 ? width : AV_CEIL_RSHIFT(width, descriptor->log2_chroma_w);
+            const uint16_t value = plane == 0 ? luma : chroma;
+            for (int r = 0; r < rows; ++r) {
+                auto *row = reinterpret_cast<uint16_t *>(frame->data[plane] + r * frame->linesize[plane]);
+                std::fill(row, row + cols, value);
+            }
+        }
+        return frame;
+    }
+
+    FramePointer makeNv12Frame(const int width, const int height, const uint8_t luma, const uint8_t chroma) {
+        FramePointer frame(av_frame_alloc());
+        frame->format = AV_PIX_FMT_NV12;
+        frame->width = width;
+        frame->height = height;
+        frame->color_range = AVCOL_RANGE_JPEG;
+        frame->colorspace = AVCOL_SPC_BT709;
+        CHECK(av_frame_get_buffer(frame.get(), 32) >= 0);
+        std::memset(frame->data[0], luma, static_cast<size_t>(frame->linesize[0]) * height);
+        const int chromaRows = AV_CEIL_RSHIFT(height, 1);
+        std::memset(frame->data[1], chroma, static_cast<size_t>(frame->linesize[1]) * chromaRows);
+        return frame;
+    }
+}
+
+TEST(converter_converts_full_range_10bit_and_nv12_to_limited_range) {
+    Yuv420Converter converter;
+    FramePointer destination(av_frame_alloc());
+
+    for (const AVPixelFormat format: {AV_PIX_FMT_YUV420P10, AV_PIX_FMT_YUV422P10}) {
+        const FramePointer white = makeYuv10Frame(format, 16, 16, 1023, 512);
+        converter.convert(white.get(), destination.get());
+        CHECK(destination->color_range == AVCOL_RANGE_MPEG);
+        CHECK(near(lastLuma(destination.get()), 235, 3));
+
+        const FramePointer black = makeYuv10Frame(format, 16, 16, 0, 512);
+        converter.convert(black.get(), destination.get());
+        CHECK(destination->color_range == AVCOL_RANGE_MPEG);
+        CHECK(near(lastLuma(destination.get()), 16, 3));
+    }
+
+    const FramePointer nv12White = makeNv12Frame(16, 16, 255, 128);
+    converter.convert(nv12White.get(), destination.get());
+    CHECK(destination->color_range == AVCOL_RANGE_MPEG);
+    CHECK(near(lastLuma(destination.get()), 235, 3));
+
+    const FramePointer nv12Black = makeNv12Frame(16, 16, 0, 128);
+    converter.convert(nv12Black.get(), destination.get());
+    CHECK(destination->color_range == AVCOL_RANGE_MPEG);
+    CHECK(near(lastLuma(destination.get()), 16, 3));
+}
+
+TEST(converter_tags_pal8_hd_sources_as_bt601_limited_and_preserves_color) {
+    Yuv420Converter converter;
+    FramePointer destination(av_frame_alloc());
+
+    for (const AVColorRange range: {AVCOL_RANGE_UNSPECIFIED, AVCOL_RANGE_JPEG}) {
+        FramePointer pal(av_frame_alloc());
+        pal->format = AV_PIX_FMT_PAL8;
+        pal->width = 16;
+        pal->height = 720;
+        pal->color_range = range;
+        CHECK(av_frame_get_buffer(pal.get(), 32) >= 0);
+        auto *palette = reinterpret_cast<uint32_t *>(pal->data[1]);
+        std::fill(palette, palette + 256, 0xFFFF0000u);
+        std::memset(pal->data[0], 0, static_cast<size_t>(pal->linesize[0]) * 720);
+
+        converter.convert(pal.get(), destination.get());
+        CHECK(destination->colorspace == AVCOL_SPC_SMPTE170M);
+        CHECK(destination->color_range == AVCOL_RANGE_MPEG);
+        CHECK(near(lastLuma(destination.get()), 81, 4));
+        CHECK(near(lastChroma(destination.get(), 1), 90, 4));
+        CHECK(near(lastChroma(destination.get(), 2), 240, 4));
+    }
+}
+
+TEST(color_matrix_supports_bt2020) {
+    CHECK(resolve_colorspace(AVCOL_SPC_BT2020_NCL, 480) == AVCOL_SPC_BT2020_NCL);
+    CHECK(resolve_colorspace(AVCOL_SPC_BT2020_CL, 480) == AVCOL_SPC_BT2020_NCL);
+    roundTripColors(0.2627, 0.0593, false, AVCOL_SPC_BT2020_NCL, 2160);
+    roundTripColors(0.2627, 0.0593, true, AVCOL_SPC_BT2020_NCL, 2160);
+    roundTripColors(0.2627, 0.0593, false, AVCOL_SPC_BT2020_CL, 1080);
+}

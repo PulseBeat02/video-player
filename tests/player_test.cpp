@@ -28,6 +28,11 @@
 #include "player_gpu.h"
 #include "test_support.h"
 
+extern "C" {
+#include <libavcodec/avcodec.h>
+#include <libavformat/avformat.h>
+}
+
 namespace {
     using Clock = std::chrono::steady_clock;
 
@@ -49,6 +54,7 @@ namespace {
         std::atomic<int> seeks{0};
         std::atomic<int> frames{0};
         std::atomic<int> redraws{0};
+        std::atomic<int> audioChunks{0};
         std::atomic<bool> stopRequested{false};
         std::thread::id stopThread;
 
@@ -71,6 +77,7 @@ namespace {
             };
             adapter.onSeek = [this](double) { ++seeks; };
             adapter.onRedraw = [this] { ++redraws; };
+            adapter.onAudio = [this](const AudioSampleBuffer &) { ++audioChunks; };
             adapter.shouldStopPlayback = [this] { return stopRequested.load(); };
             adapter.onFrame = [this](const VideoPixelBuffer &buffer) { onFrame(buffer); };
         }
@@ -236,6 +243,7 @@ namespace {
         const TemporaryDirectory directory;
         Y4mSpec spec;
         spec.frames = 100;
+        spec.lumaStep = 2;
         PlayerType player(directory.writeY4m("video.y4m", spec).c_str());
         Recorder recorder(spec);
         recorder.clock = [&] { return player.getCurrentTime(); };
@@ -463,4 +471,352 @@ TEST(gpu_player_falls_back_to_the_frame_callback_without_a_redraw_callback) {
     player.play(recorder.adapter);
     controller.join();
     CHECK(framesAfter > framesBefore);
+}
+
+namespace {
+    template<class PlayerType>
+    void checkStopFromStartAndPlay() {
+        const TemporaryDirectory directory;
+        const Y4mSpec spec;
+        const std::string path = directory.writeY4m("video.y4m", spec);
+        {
+            PlayerType player(path.c_str());
+            Recorder recorder(spec);
+            recorder.adapter.onStart = [&] {
+                ++recorder.starts;
+                player.stop();
+            };
+            player.play(recorder.adapter);
+            CHECK(recorder.frames == 0);
+            CHECK(recorder.stops == 1);
+        }
+        {
+            PlayerType player(path.c_str());
+            Recorder recorder(spec);
+            recorder.adapter.onPlay = [&] { player.stop(); };
+            player.play(recorder.adapter);
+            CHECK(recorder.frames == 0);
+            CHECK(recorder.stops == 1);
+        }
+    }
+
+    // MPEG-2 video at 25 fps. Its decoder holds the last frame back until it is drained.
+    std::string writeDelayedNut(const TemporaryDirectory &directory, const int frames) {
+        const std::string path = directory.path("delayed.nut");
+        const AVCodec *encoderCodec = avcodec_find_encoder(AV_CODEC_ID_MPEG2VIDEO);
+        if (!encoderCodec) {
+            throw TestSkipped("no MPEG-2 encoder available");
+        }
+        AVCodecContext *encoder = avcodec_alloc_context3(encoderCodec);
+        CHECK(encoder != nullptr);
+        encoder->width = 64;
+        encoder->height = 64;
+        encoder->pix_fmt = AV_PIX_FMT_YUV420P;
+        encoder->time_base = AVRational{1, 25};
+        encoder->framerate = AVRational{25, 1};
+        encoder->max_b_frames = 0;
+        CHECK(avcodec_open2(encoder, encoderCodec, nullptr) >= 0);
+
+        AVFormatContext *fmt = nullptr;
+        CHECK(avformat_alloc_output_context2(&fmt, nullptr, "nut", path.c_str()) >= 0 && fmt != nullptr);
+        AVStream *stream = avformat_new_stream(fmt, nullptr);
+        CHECK(stream != nullptr);
+        stream->time_base = encoder->time_base;
+        CHECK(avcodec_parameters_from_context(stream->codecpar, encoder) >= 0);
+        CHECK(avio_open(&fmt->pb, path.c_str(), AVIO_FLAG_WRITE) >= 0);
+        CHECK(avformat_write_header(fmt, nullptr) >= 0);
+
+        AVFrame *picture = av_frame_alloc();
+        AVPacket *pkt = av_packet_alloc();
+        CHECK(picture != nullptr && pkt != nullptr);
+        picture->format = encoder->pix_fmt;
+        picture->width = encoder->width;
+        picture->height = encoder->height;
+        CHECK(av_frame_get_buffer(picture, 0) >= 0);
+
+        const auto writePackets = [&] {
+            while (avcodec_receive_packet(encoder, pkt) >= 0) {
+                pkt->stream_index = stream->index;
+                av_packet_rescale_ts(pkt, encoder->time_base, stream->time_base);
+                CHECK(av_interleaved_write_frame(fmt, pkt) >= 0);
+            }
+        };
+        for (int i = 0; i < frames; ++i) {
+            CHECK(av_frame_make_writable(picture) >= 0);
+            for (int plane = 0; plane < 3; ++plane) {
+                const int rows = plane == 0 ? picture->height : picture->height / 2;
+                std::fill(picture->data[plane], picture->data[plane] + picture->linesize[plane] * rows,
+                          static_cast<uint8_t>(128));
+            }
+            picture->pts = i;
+            CHECK(avcodec_send_frame(encoder, picture) >= 0);
+            writePackets();
+        }
+        CHECK(avcodec_send_frame(encoder, nullptr) >= 0);
+        writePackets();
+
+        CHECK(av_write_trailer(fmt) >= 0);
+        av_packet_free(&pkt);
+        av_frame_free(&picture);
+        avcodec_free_context(&encoder);
+        avio_closep(&fmt->pb);
+        avformat_free_context(fmt);
+        return path;
+    }
+
+    template<class PlayerType>
+    void checkSeekDuringDrain() {
+        const TemporaryDirectory directory;
+        constexpr int frames = 5;
+        PlayerType player(writeDelayedNut(directory, frames).c_str());
+        Recorder recorder{Y4mSpec{}};
+        std::atomic<bool> sought{false};
+        recorder.frameHook = [&](const int index) {
+            // The last frame only leaves the decoder while it is being drained.
+            if (index == frames - 1 && !sought.exchange(true)) {
+                player.seek(0.0);
+            }
+        };
+        player.play(recorder.adapter);
+        CHECK(recorder.seeks == 1);
+        CHECK(recorder.frames > frames);
+    }
+
+    // Raw video at 100 fps starting at startPts hundredths of a second, optionally followed by 10 ms audio packets.
+    std::string writeNut(const TemporaryDirectory &directory, const int frames, const int64_t startPts,
+                         const int audioPackets = 0) {
+        const std::string path = directory.path("video.nut");
+        AVFormatContext *fmt = nullptr;
+        CHECK(avformat_alloc_output_context2(&fmt, nullptr, "nut", path.c_str()) >= 0 && fmt != nullptr);
+        AVStream *stream = avformat_new_stream(fmt, nullptr);
+        CHECK(stream != nullptr);
+        stream->time_base = AVRational{1, 100};
+        stream->codecpar->codec_type = AVMEDIA_TYPE_VIDEO;
+        stream->codecpar->codec_id = AV_CODEC_ID_RAWVIDEO;
+        stream->codecpar->codec_tag = avcodec_pix_fmt_to_codec_tag(AV_PIX_FMT_YUV420P);
+        stream->codecpar->format = AV_PIX_FMT_YUV420P;
+        // A frame is larger than NUT's sync point spacing, so that every frame can be sought to.
+        constexpr int side = 160;
+        stream->codecpar->width = side;
+        stream->codecpar->height = side;
+        AVStream *audio = nullptr;
+        if (audioPackets > 0) {
+            audio = avformat_new_stream(fmt, nullptr);
+            CHECK(audio != nullptr);
+            audio->time_base = AVRational{1, 100};
+            audio->codecpar->codec_type = AVMEDIA_TYPE_AUDIO;
+            audio->codecpar->codec_id = AV_CODEC_ID_PCM_S16LE;
+            audio->codecpar->format = AV_SAMPLE_FMT_S16;
+            audio->codecpar->sample_rate = 8000;
+            av_channel_layout_default(&audio->codecpar->ch_layout, 1);
+        }
+        CHECK(avio_open(&fmt->pb, path.c_str(), AVIO_FLAG_WRITE) >= 0);
+        CHECK(avformat_write_header(fmt, nullptr) >= 0);
+
+        AVPacket *pkt = av_packet_alloc();
+        CHECK(pkt != nullptr);
+        constexpr int ySize = side * side;
+        constexpr int uvSize = ySize / 4;
+        const int totalSize = ySize + 2 * uvSize;
+        for (int i = 0; i < frames; ++i) {
+            CHECK(av_new_packet(pkt, totalSize) >= 0);
+            std::fill(pkt->data, pkt->data + ySize, static_cast<uint8_t>(16 + i * 5));
+            std::fill(pkt->data + ySize, pkt->data + totalSize, static_cast<uint8_t>(128));
+            pkt->stream_index = stream->index;
+            pkt->pts = startPts + i;
+            pkt->dts = startPts + i;
+            pkt->duration = 1;
+            // The muxer picks its own time base when it writes the header.
+            av_packet_rescale_ts(pkt, AVRational{1, 100}, stream->time_base);
+            pkt->flags |= AV_PKT_FLAG_KEY;
+            CHECK(av_interleaved_write_frame(fmt, pkt) >= 0);
+            av_packet_unref(pkt);
+        }
+        for (int i = 0; i < audioPackets; ++i) {
+            constexpr int bytes = 80 * 2;
+            CHECK(av_new_packet(pkt, bytes) >= 0);
+            std::fill(pkt->data, pkt->data + bytes, static_cast<uint8_t>(0));
+            pkt->stream_index = audio->index;
+            pkt->pts = startPts + i;
+            pkt->dts = startPts + i;
+            pkt->duration = 1;
+            av_packet_rescale_ts(pkt, AVRational{1, 100}, audio->time_base);
+            pkt->flags |= AV_PKT_FLAG_KEY;
+            CHECK(av_interleaved_write_frame(fmt, pkt) >= 0);
+            av_packet_unref(pkt);
+        }
+        av_packet_free(&pkt);
+        CHECK(av_write_trailer(fmt) >= 0);
+        avio_closep(&fmt->pb);
+        avformat_free_context(fmt);
+        return path;
+    }
+
+    double videoStartSeconds(const std::string &path) {
+        AVFormatContext *fmt = nullptr;
+        CHECK(avformat_open_input(&fmt, path.c_str(), nullptr, nullptr) == 0);
+        CHECK(avformat_find_stream_info(fmt, nullptr) >= 0);
+        const AVStream *stream = fmt->streams[0];
+        const double seconds = static_cast<double>(stream->start_time) * av_q2d(stream->time_base);
+        avformat_close_input(&fmt);
+        return seconds;
+    }
+
+    template<class PlayerType>
+    void checkNonZeroStartTime() {
+        const TemporaryDirectory directory;
+        const std::string path = writeNut(directory, 20, 1000);
+        CHECK(videoStartSeconds(path) > 5.0);
+        PlayerType player(path.c_str());
+        CHECK(std::fabs(player.getCurrentTime()) < 0.05);
+
+        Y4mSpec spec;
+        spec.lumaBase = 16;
+        spec.lumaStep = 5;
+        Recorder recorder(spec);
+        recorder.clock = [&] { return player.getCurrentTime(); };
+        bool sought = false;
+        recorder.frameHook = [&](const int index) {
+            if (index == 2 && !sought) {
+                sought = true;
+                player.seek(0.10);
+            }
+        };
+        player.play(recorder.adapter);
+        CHECK(recorder.seeks == 1);
+        CHECK(recorder.times.size() > 3);
+        CHECK(recorder.times[0] < 1.0);
+        CHECK(std::fabs(recorder.times[3] - 0.10) < 0.05);
+        CHECK(std::abs(recorder.frameNumbers[3] - 10) <= 2);
+    }
+
+    // Once the video has ended, as with cover art, only audio packets are left to read.
+    template<class PlayerType>
+    void checkAudioIsNotReadWhilePaused() {
+        const TemporaryDirectory directory;
+        PlayerType player(writeNut(directory, 1, 0, 50).c_str());
+        Recorder recorder{Y4mSpec{}};
+        int chunksBefore = -1;
+        int chunksAfter = -1;
+        std::thread controller;
+        recorder.frameHook = [&](const int index) {
+            if (index == 0) {
+                player.pause();
+                controller = std::thread([&] {
+                    chunksBefore = recorder.audioChunks;
+                    std::this_thread::sleep_for(PAUSE_OBSERVATION);
+                    chunksAfter = recorder.audioChunks;
+                    player.resume();
+                });
+            }
+        };
+
+        player.play(recorder.adapter);
+        controller.join();
+        CHECK(chunksAfter == chunksBefore);
+        CHECK(recorder.audioChunks > chunksAfter);
+    }
+}
+
+TEST(cpu_player_stop_from_on_start_and_on_play) {
+    checkStopFromStartAndPlay<Player>();
+}
+
+TEST(gpu_player_stop_from_on_start_and_on_play) {
+    checkStopFromStartAndPlay<PlayerGPU>();
+}
+
+TEST(cpu_player_stop_and_seek_return_quickly_on_slow_video) {
+    const TemporaryDirectory directory;
+    Y4mSpec spec;
+    spec.frames = 5;
+    spec.framesPerSecond = 1;
+    const std::string path = directory.writeY4m("slow.y4m", spec);
+
+    {
+        Player player(path.c_str());
+        Recorder recorder(spec);
+        std::thread stopper;
+        recorder.frameHook = [&](const int index) {
+            if (index == 0) {
+                stopper = std::thread([&] {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+                    player.stop();
+                });
+            }
+        };
+        const auto start = Clock::now();
+        player.play(recorder.adapter);
+        stopper.join();
+        CHECK(secondsSince(start) < 0.5);
+        CHECK(recorder.frames == 1);
+    }
+    {
+        Player player(path.c_str());
+        Recorder recorder(spec);
+        std::thread seeker;
+        recorder.frameHook = [&](const int index) {
+            if (index == 0) {
+                seeker = std::thread([&] {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+                    player.seek(0.0);
+                });
+            } else if (index == 1) {
+                player.stop();
+            }
+        };
+        const auto start = Clock::now();
+        player.play(recorder.adapter);
+        seeker.join();
+        CHECK(secondsSince(start) < 0.5);
+        CHECK(recorder.seeks == 1);
+    }
+}
+
+TEST(cpu_player_seek_during_final_drain) {
+    checkSeekDuringDrain<Player>();
+}
+
+TEST(gpu_player_seek_during_final_drain) {
+    checkSeekDuringDrain<PlayerGPU>();
+}
+
+TEST(cpu_player_on_seek_fires_on_playback_thread_after_seek) {
+    const TemporaryDirectory directory;
+    Y4mSpec spec;
+    spec.frames = 30;
+    Player player(directory.writeY4m("video.y4m", spec).c_str());
+    Recorder recorder(spec);
+    const std::thread::id playThread = std::this_thread::get_id();
+    std::thread::id seekCallbackThread;
+    recorder.adapter.onSeek = [&](double) {
+        ++recorder.seeks;
+        seekCallbackThread = std::this_thread::get_id();
+    };
+    std::thread seeker;
+    recorder.frameHook = [&](const int index) {
+        if (index == 2) {
+            seeker = std::thread([&] { player.seek(0.05); });
+        }
+    };
+    player.play(recorder.adapter);
+    seeker.join();
+    CHECK(recorder.seeks == 1);
+    CHECK(seekCallbackThread == playThread);
+}
+
+TEST(cpu_player_does_not_read_audio_while_paused) {
+    checkAudioIsNotReadWhilePaused<Player>();
+}
+
+TEST(gpu_player_does_not_read_audio_while_paused) {
+    checkAudioIsNotReadWhilePaused<PlayerGPU>();
+}
+
+TEST(cpu_player_nonzero_start_time) {
+    checkNonZeroStartTime<Player>();
+}
+
+TEST(gpu_player_nonzero_start_time) {
+    checkNonZeroStartTime<PlayerGPU>();
 }

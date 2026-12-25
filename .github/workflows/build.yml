@@ -56,12 +56,14 @@ jobs:
         shell: bash
         run: mkdir -p "${{ github.workspace }}/vcpkg-cache"
 
-      - name: Cache vcpkg binaries
-        uses: actions/cache@v4
+      - name: Restore vcpkg binaries
+        id: vcpkg-cache
+        uses: actions/cache/restore@v4
         with:
           path: ${{ github.workspace }}/vcpkg-cache
-          key: vcpkg-${{ matrix.triplet }}-${{ hashFiles('vcpkg.json', '.github/triplets/**') }}
+          key: vcpkg-${{ matrix.triplet }}-${{ hashFiles('vcpkg.json', '.github/triplets/**') }}-${{ github.run_id }}-${{ github.run_attempt }}
           restore-keys: |
+            vcpkg-${{ matrix.triplet }}-${{ hashFiles('vcpkg.json', '.github/triplets/**') }}-
             vcpkg-${{ matrix.triplet }}-
 
       - name: Install Linux system deps
@@ -120,6 +122,13 @@ jobs:
             -DVCPKG_TARGET_TRIPLET=${{ matrix.triplet }} \
             -DVCPKG_MANIFEST_MODE=ON \
             -DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded
+
+      - name: Save vcpkg binaries
+        if: always() && steps.vcpkg-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ github.workspace }}/vcpkg-cache
+          key: vcpkg-${{ matrix.triplet }}-${{ hashFiles('vcpkg.json', '.github/triplets/**') }}-${{ github.run_id }}-${{ github.run_attempt }}
 
       - name: Upload vcpkg logs
         if: failure()

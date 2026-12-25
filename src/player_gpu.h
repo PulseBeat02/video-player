@@ -195,6 +195,7 @@ private:
 
     int video_stream_index = -1;
     int audio_stream_index = -1;
+    int64_t stream_start = 0;
     double timebase = 0.0;
     double audio_timebase = 0.0;
 

@@ -36,9 +36,10 @@ struct AVStream;
 struct AVPacket;
 
 // play() blocks its thread until playback ends. pause(), resume(), stop(), seek() and getCurrentTime() may be called
-// from other threads. The control methods call the listener's callbacks while holding a lock that play() takes before
-// it returns, so a callback must not wait for play() to finish. The listener is borrowed: play() forgets it before it
-// returns, and the control methods do nothing but change the state while no play() is running.
+// from other threads. pause() and resume() call the listener's callbacks while holding a lock that play() takes before
+// it returns, so a callback must not wait for play() to finish; onSeek() is called on the playback thread when the seek
+// is performed. The listener is borrowed: play() forgets it before it returns, and the control methods do nothing but
+// change the state while no play() is running.
 
 class Player {
 public:
@@ -203,6 +204,7 @@ private:
 
     int video_stream_index = -1;
     int audio_stream_index = -1;
+    int64_t stream_start = 0;
     double timebase = 0.0;
     double audio_timebase = 0.0;
 

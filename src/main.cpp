@@ -25,6 +25,11 @@
 
 constexpr double MAX_AUDIO_DRAIN_SECONDS = 5.0;
 
+bool poll_and_should_stop() {
+    glfwPollEvents();
+    return should_stop();
+}
+
 void setup() {
     init_gl_window();
     init_openal_renderer();
@@ -32,7 +37,7 @@ void setup() {
 
 void teardown() {
     if (!should_stop()) {
-        drain_openal(MAX_AUDIO_DRAIN_SECONDS);
+        drain_openal(MAX_AUDIO_DRAIN_SECONDS, poll_and_should_stop);
     }
     destroy_openal_renderer();
     destroy_gl_window();
@@ -54,7 +59,9 @@ int main(const int argc, char *argv[]) {
         adapter.onStop = teardown;
         adapter.onFrame = display_opengl;
         adapter.onRedraw = redraw_opengl;
-        adapter.onAudio = play_openal;
+        adapter.onAudio = [](const AudioSampleBuffer &buffer) {
+            play_openal(buffer, poll_and_should_stop);
+        };
         adapter.onPause = pause_openal;
         adapter.onResume = resume_openal;
         adapter.onSeek = flush_audio_on_seek;

@@ -142,8 +142,8 @@ struct YuvToRgbParameters {
     float chromaScale;
 };
 
-// BT.709 when colorspace is BT.709, BT.601 when it is a BT.601 family colour space, otherwise BT.709 for
-// height >= 720 and BT.601 below. Returns an AVCOL_SPC_* value.
+// BT.2020 when colorspace is BT.2020 (NCL or CL), BT.709 when it is BT.709, BT.601 when it is a BT.601 family
+// colour space, otherwise BT.709 for height >= 720 and BT.601 below. Returns an AVCOL_SPC_* value.
 int resolve_colorspace(int colorspace, int height);
 
 // color_range is an AVCOL_RANGE_* value; only JPEG (full) is treated as full range.

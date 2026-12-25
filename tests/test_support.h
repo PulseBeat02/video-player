@@ -61,6 +61,7 @@ struct Y4mSpec {
     // "420mpeg2" or "444".
     std::string chroma = "420mpeg2";
     // The luma of frame n is lumaBase + lumaStep * n.
+    // frame_number_from_luma is only valid while lumaBase + lumaStep * frame <= 255.
     int lumaBase = 10;
     int lumaStep = 5;
     int uValue = 77;

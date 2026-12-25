@@ -80,6 +80,8 @@ void PlayerGPU::findVideoStream() {
     }
     const auto *video_stream = format_context->streams[video_stream_index];
     timebase = av_q2d(video_stream->time_base);
+    stream_start = video_stream->start_time != AV_NOPTS_VALUE ? video_stream->start_time : 0;
+    base_ts = stream_start;
     codec = codec_ptr;
 }
 
@@ -286,14 +288,12 @@ bool PlayerGPU::checkExternalStopRequest() const {
 }
 
 void PlayerGPU::handleSeekRequest() {
-    if (!seek_requested.load()) return;
-    const auto target = seek_target.load();
-    seek_requested = false;
-    performSeek(target);
+    if (!seek_requested.exchange(false)) return;
+    performSeek(seek_target.load());
 }
 
 void PlayerGPU::performSeek(const double time_seconds) {
-    const auto timestamp = static_cast<int64_t>(time_seconds / timebase);
+    const auto timestamp = stream_start + static_cast<int64_t>(time_seconds / timebase);
     if (const auto seek_result = av_seek_frame(format_context, video_stream_index, timestamp, AVSEEK_FLAG_BACKWARD);
         seek_result < 0) {
         return;
@@ -321,7 +321,7 @@ double PlayerGPU::getDuration() const {
 
 double PlayerGPU::getCurrentTime() const {
     std::lock_guard lock(timing_mutex);
-    const double base = static_cast<double>(base_ts) * timebase;
+    const double base = static_cast<double>(base_ts - stream_start) * timebase;
     if (!timing_started.load()) return base;
     return base + (paused.load() ? pause_time : elapsedSecondsLocked());
 }
@@ -390,14 +390,14 @@ FrameCopy PlayerGPU::copyFrame(const AVFrame *yuv420_frame) const {
 }
 
 void PlayerGPU::play(PlayerEventAdapter &listener) {
+    stopped = false;
     setAdapter(&listener);
     const ScopeExit forgetListener([this] { setAdapter(nullptr); });
     listener.onStart();
     listener.onPlay();
     glfwSwapInterval(1);
 
-    stopped = false;
-    resetTiming();
+    resetTiming(stream_start);
     consecutive_drops = 0;
     last_present_time = std::chrono::steady_clock::now();
 
@@ -407,39 +407,58 @@ void PlayerGPU::play(PlayerEventAdapter &listener) {
     };
     std::optional<FrameCopy> lastPresented;
     while (!shouldStopPlayback()) {
-        handleSeekRequest();
-        if (!readNextPacket()) {
-            break;
-        }
-        if (isAudioPacket()) {
-            processAudioPacket();
-            av_packet_unref(packet);
-            continue;
-        }
-        if (!isVideoPacket()) {
-            av_packet_unref(packet);
-            continue;
-        }
-        if (!trySendPacket()) {
-            av_packet_unref(packet);
-            continue;
-        }
-        decodeAndPresentAvailableFrames(callback, lastPresented);
-        av_packet_unref(packet);
-    }
-    flushDecoder();
-    drainDecoderAndPresent(callback, lastPresented);
-
-    if (audio_decoder) {
-        avcodec_send_packet(audio_decoder, nullptr);
         while (!shouldStopPlayback()) {
-            if (!tryReceiveAudioFrame(audio_frame)) {
+            handleSeekRequest();
+            if (!readNextPacket()) {
                 break;
             }
-            if (resampleAudio(audio_frame, audio_resampled)) {
-                const auto buffer = constructAudioBuffer(audio_resampled);
-                listener.onAudio(buffer);
+            if (isAudioPacket()) {
+                pumpPause(callback, lastPresented);
+                if (shouldStopPlayback()) {
+                    av_packet_unref(packet);
+                    break;
+                }
+                if (seek_requested.load()) {
+                    av_packet_unref(packet);
+                    continue;
+                }
+                processAudioPacket();
+                av_packet_unref(packet);
+                continue;
             }
+            if (!isVideoPacket()) {
+                av_packet_unref(packet);
+                continue;
+            }
+            if (!trySendPacket()) {
+                av_packet_unref(packet);
+                continue;
+            }
+            decodeAndPresentAvailableFrames(callback, lastPresented);
+            av_packet_unref(packet);
+        }
+        if (!seek_requested.load() && !shouldStopPlayback()) {
+            flushDecoder();
+            drainDecoderAndPresent(callback, lastPresented);
+        }
+        if (audio_decoder && !seek_requested.load() && !shouldStopPlayback()) {
+            avcodec_send_packet(audio_decoder, nullptr);
+            while (!shouldStopPlayback() && !seek_requested.load()) {
+                pumpPause(callback, lastPresented);
+                if (shouldStopPlayback() || seek_requested.load()) {
+                    break;
+                }
+                if (!tryReceiveAudioFrame(audio_frame)) {
+                    break;
+                }
+                if (resampleAudio(audio_frame, audio_resampled)) {
+                    const auto buffer = constructAudioBuffer(audio_resampled);
+                    listener.onAudio(buffer);
+                }
+            }
+        }
+        if (!seek_requested.load() || shouldStopPlayback()) {
+            break;
         }
     }
 
@@ -465,7 +484,7 @@ void PlayerGPU::redrawLastPresented(
 void PlayerGPU::pumpPause(
     const std::function<void(const VideoPixelBuffer &)> &onFrame,
     const std::optional<FrameCopy> &lastPresented) const {
-    while (paused.load() && !shouldStopPlayback()) {
+    while (paused.load() && !shouldStopPlayback() && !seek_requested.load()) {
         if (lastPresented) {
             redrawLastPresented(onFrame, *lastPresented);
         } else {
@@ -479,9 +498,9 @@ void PlayerGPU::presentWhileWaiting(
     const std::optional<FrameCopy> &lastPresented,
     const double targetPresentationSec) const {
     if (!lastPresented) return;
-    while (!shouldStopPlayback()) {
+    while (!shouldStopPlayback() && !seek_requested.load()) {
         pumpPause(onFrame, lastPresented);
-        if (shouldStopPlayback()) return;
+        if (shouldStopPlayback() || seek_requested.load()) return;
         if (const double nowSec = elapsedSeconds(); nowSec + EARLY_EPSILON_SEC >= targetPresentationSec) break;
         redrawLastPresented(onFrame, *lastPresented);
     }
@@ -519,13 +538,13 @@ void PlayerGPU::presentFrameCopyWithPts(
 void PlayerGPU::decodeAndPresentAvailableFrames(
     const std::function<void(const VideoPixelBuffer &)> &onFrame,
     std::optional<FrameCopy> &lastPresented) {
-    while (true) {
+    while (!shouldStopPlayback() && !seek_requested.load()) {
         if (!tryReceiveFrame(frame)) break;
         const auto timestamp = getFrameTimestamp(frame);
         if (!isValidTimestamp(timestamp)) {
             const AVFrame *outputFrame = getOutputFrame(frame, yuv420);
             pumpPause(onFrame, lastPresented);
-            if (shouldStopPlayback()) break;
+            if (shouldStopPlayback() || seek_requested.load()) break;
             presentFrameCopy(onFrame, lastPresented, copyFrame(outputFrame));
             last_present_time = std::chrono::steady_clock::now();
             continue;
@@ -544,7 +563,7 @@ void PlayerGPU::decodeAndPresentAvailableFrames(
         const AVFrame *outputFrame = getOutputFrame(frame, yuv420);
         presentWhileWaiting(onFrame, lastPresented, targetPresentationSec);
         pumpPause(onFrame, lastPresented);
-        if (shouldStopPlayback()) break;
+        if (shouldStopPlayback() || seek_requested.load()) break;
         presentFrameCopyWithPts(onFrame, lastPresented, copyFrame(outputFrame), targetPresentationSec);
         last_present_time = std::chrono::steady_clock::now();
     }
@@ -553,7 +572,7 @@ void PlayerGPU::decodeAndPresentAvailableFrames(
 void PlayerGPU::drainDecoderAndPresent(
     const std::function<void(const VideoPixelBuffer &)> &onFrame,
     std::optional<FrameCopy> &lastPresented) {
-    while (!shouldStopPlayback()) {
+    while (!shouldStopPlayback() && !seek_requested.load()) {
         if (!tryReceiveFrame(frame)) break;
         const AVFrame *outputFrame = getOutputFrame(frame, yuv420);
         const auto timestamp = getFrameTimestamp(outputFrame);
@@ -565,7 +584,7 @@ void PlayerGPU::drainDecoderAndPresent(
                 pumpPause(onFrame, lastPresented);
             }
         }
-        if (shouldStopPlayback()) break;
+        if (shouldStopPlayback() || seek_requested.load()) break;
         auto frameCopy = copyFrame(outputFrame);
         if (isValidTimestamp(timestamp)) {
             frameCopy.pts_sec = ptsToSeconds(timestamp);

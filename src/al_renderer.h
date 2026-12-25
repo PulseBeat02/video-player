@@ -17,13 +17,16 @@
  */
 
 #pragma once
+#include <functional>
 #include "utils.h"
 
 void init_openal_renderer();
 
 // Queues the samples. Only mono and stereo 16-bit buffers are supported; others are ignored without using a buffer.
-// The queue grows on demand up to a bound of a few seconds of audio; samples past that bound are dropped.
-void play_openal(const AudioSampleBuffer &audio_buffer);
+// The queue grows on demand up to about 3 seconds of queued audio (with a safety cap on buffer count).
+// When the queue is full and playback is active, play_openal waits for a processed buffer while polling should_abort;
+// samples are dropped only if should_abort returns true, the wait times out, or the buffer count limit is hit.
+void play_openal(const AudioSampleBuffer &audio_buffer, const std::function<bool()> &should_abort = {});
 
 void pause_openal();
 
@@ -32,8 +35,8 @@ void resume_openal();
 // Stops the source and returns every queued buffer, e.g. after a seek.
 void flush_openal();
 
-// Waits until the queued audio has been played, but at most max_seconds.
-void drain_openal(double max_seconds);
+// Waits until the queued audio has been played, but at most max_seconds, or until should_abort returns true.
+void drain_openal(double max_seconds, const std::function<bool()> &should_abort = {});
 
 int openal_queued_buffer_count();
 
