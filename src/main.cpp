@@ -39,7 +39,7 @@ int main(const int argc, char *argv[]) {
     adapter.onStart = setup;
     adapter.onStop = teardown;
     adapter.onFrame = display_opengl;
-    adapter.onAudio = play_openal;
+    //adapter.onAudio = play_openal;
     adapter.shouldStopPlayback = should_stop;
     player.play(adapter);
     return 0;
